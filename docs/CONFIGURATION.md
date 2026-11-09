@@ -12,6 +12,7 @@
 - [Configuring Storage Backend For Origin And Build-Index](#configuring-storage-backend-for-origin-and-build-index)
   - [Read-Only Registry Backend](#read-only-registry-backend)
   - [Bandwidth on Origin](#bandwidth-on-origin)
+- [Tracing In The Embedded Registry](#tracing-in-the-embedded-registry)
 
 # Examples
 
@@ -325,3 +326,9 @@ When transferring data from and to its storage backend, origins can be configure
 >      egress_bits_per_sec: 8589934592   # 8 Gbit
 >      ingress_bits_per_sec: 85899345920 # 10*8 Gbit
 >```
+
+# Tracing In The Embedded Registry
+
+Agent and proxy embed the [distribution](https://github.com/distribution/distribution) registry. That registry initializes OpenTelemetry tracing when it starts, and it is configured with the standard [OpenTelemetry environment variables](https://opentelemetry.io/docs/specs/otel/configuration/sdk-environment-variables/). When `OTEL_TRACES_EXPORTER` is not set, it exports traces to `https://localhost:4318/v1/traces` and logs an error when nothing listens there.
+
+The Kraken agent, proxy and herd images set `OTEL_TRACES_EXPORTER=none`. Set the variable to your exporter to send traces to a collector. If you run the binaries without these images, set the variable yourself.

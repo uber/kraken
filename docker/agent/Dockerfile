@@ -42,6 +42,10 @@ COPY ./test/tls /etc/kraken/tls
 
 RUN chmod +x /usr/bin/kraken-agent
 
+# The embedded registry exports OpenTelemetry traces to localhost by default.
+# Override this variable to send them to a collector.
+ENV OTEL_TRACES_EXPORTER=none
+
 USER ${USERNAME}
 
 WORKDIR /etc/kraken
