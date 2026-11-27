@@ -18,12 +18,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	stdpath "path"
 	"time"
 
 	"github.com/uber/kraken/lib/dockerregistry/transfer"
 	"github.com/uber/kraken/lib/store"
 	"github.com/uber/kraken/lib/store/metadata"
+	"github.com/uber/kraken/utils/closers"
 	"github.com/uber/kraken/utils/log"
 
 	storagedriver "github.com/docker/distribution/registry/storage/driver"
@@ -128,12 +130,12 @@ func (u *casUploads) putBlobContent(path string, content []byte) error {
 	if err != nil {
 		return fmt.Errorf("get digest: %s", err)
 	}
-	if err := u.cas.CreateCacheFile(d.Hex(), bytes.NewReader(content)); err != nil {
-		return fmt.Errorf("create cache file: %w", err)
-	}
 	if err := u.transferer.Upload("TODO", d, store.NewBufferFileReader(content)); err != nil {
 		log.With("digest", d, "size", len(content)).Errorf("Failed to upload blob: %s", err)
 		return fmt.Errorf("upload: %w", err)
+	}
+	if err := u.cas.CreateCacheFile(d.Hex(), bytes.NewReader(content)); err != nil {
+		return fmt.Errorf("create cache file: %w", err)
 	}
 	log.With("digest", d, "size", len(content)).Debug("Blob uploaded")
 	return nil
@@ -203,16 +205,20 @@ func (u *casUploads) move(uploadPath, blobPath string) error {
 	if err != nil {
 		return fmt.Errorf("get blob uuid: %s", err)
 	}
-	if err := u.cas.MoveUploadFileToCache(uuid, d.Hex()); err != nil {
-		return fmt.Errorf("move upload file to cache: %w", err)
-	}
-	f, err := u.cas.GetCacheFileReader(d.Hex())
+	f, err := u.cas.GetUploadFileReader(uuid)
 	if err != nil {
-		return fmt.Errorf("get cache file: %w", err)
+		return fmt.Errorf("get upload file: %w", err)
 	}
+	defer closers.Close(f)
 	if err := u.transferer.Upload("TODO", d, f); err != nil {
 		log.With("uuid", uuid, "digest", d).Errorf("Failed to upload blob: %s", err)
+		if err := u.cas.DeleteUploadFile(uuid); err != nil && !os.IsNotExist(err) {
+			log.With("uuid", uuid).Errorf("Failed to delete upload file: %s", err)
+		}
 		return fmt.Errorf("upload: %w", err)
+	}
+	if err := u.cas.MoveUploadFileToCache(uuid, d.Hex()); err != nil && !os.IsExist(err) {
+		return fmt.Errorf("move upload file to cache: %w", err)
 	}
 	log.With("uuid", uuid, "digest", d).Debug("Blob uploaded")
 	return nil
