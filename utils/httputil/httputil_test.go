@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -409,4 +410,44 @@ func TestIsNetworkError(t *testing.T) {
 			require.Equal(t, tt.wantNetworkErr, IsNetworkError(tt.giveErr))
 		})
 	}
+}
+
+type closeRecorder struct {
+	io.Reader
+	closed bool
+}
+
+func (c *closeRecorder) Close() error {
+	c.closed = true
+	return nil
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestSendRetryClosesDiscardedResponseBodies(t *testing.T) {
+	require := require.New(t)
+
+	var bodies []*closeRecorder
+	transport := roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		resp := newResponse(http.StatusServiceUnavailable)
+		if len(bodies) == 2 {
+			resp = newResponse(http.StatusOK)
+		}
+		body := &closeRecorder{Reader: resp.Body}
+		bodies = append(bodies, body)
+		resp.Body = body
+		return resp, nil
+	})
+
+	_, err := Get(
+		_testURL,
+		SendRetry(RetryBackoff(backoff.WithMaxRetries(backoff.NewConstantBackOff(0), 2))),
+		SendTransport(transport))
+	require.NoError(err)
+	require.Len(bodies, 3)
+	require.True(bodies[0].closed)
+	require.True(bodies[1].closed)
+	require.False(bodies[2].closed)
 }
