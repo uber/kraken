@@ -15,6 +15,7 @@ package tagtype
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"testing"
@@ -28,7 +29,6 @@ import (
 	mockblobclient "github.com/uber/kraken/mocks/origin/blobclient"
 	"github.com/uber/kraken/origin/blobclient"
 	"github.com/uber/kraken/utils/dockerutil"
-	"github.com/uber/kraken/utils/errutil"
 	"github.com/uber/kraken/utils/httputil"
 	"github.com/uber/kraken/utils/mockutil"
 )
@@ -314,7 +314,7 @@ func TestDockerResolver_DownloadManifest_RetryOnWrappedNetworkError(t *testing.T
 	// The origin cluster client wraps the per-origin errors, so a network
 	// error reaches the resolver inside "all origins unavailable: ...".
 	networkErr := fmt.Errorf("all origins unavailable: %w",
-		errutil.Join([]error{fmt.Errorf("origin origin-1: %w", httputil.NetworkError{})}))
+		errors.Join(fmt.Errorf("origin origin-1: %w", httputil.NetworkError{})))
 
 	mockOrigin.EXPECT().
 		DownloadBlob(gomock.Any(), tag, manifest, gomock.Any()).
