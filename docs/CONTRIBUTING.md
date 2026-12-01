@@ -18,6 +18,12 @@ Please follow standard fork-and-pull workflow.
 
 If you are new to Kraken, have a look at our [good first issues](https://github.com/uber/kraken/issues?q=is%3Aissue+state%3Aopen+label%3A%22good+first+issue%22) to get started.
 
+## AI policy
+
+You may use AI to help create your PR. However, please make sure you review and
+understand every change in the PR. As the author, you are responsible for the
+final PR. PRs that appear fully automated may be closed automatically.
+
 ## Setup
 
 Most tests and scripts assumes the developer to have Docker installed locally.
