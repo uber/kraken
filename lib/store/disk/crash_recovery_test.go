@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/uber-go/tally"
@@ -209,6 +210,13 @@ func TestCrashRecovery(t *testing.T) {
 		require.NoError(eF.Close())
 		require.NoError(store.MarkComplete(eKey))
 		require.Equal([]string{cKey, dKey, eKey}, store.impl.evictionOrder()) // a is unevictable and b is incomplete
+
+		// Recovery uses modification times, which can be equal for rapid writes.
+		baseTime := time.Unix(1600000000, 0)
+		for i, key := range []string{cKey, dKey, eKey} {
+			mtime := baseTime.Add(time.Duration(i) * time.Second)
+			require.NoError(os.Chtimes(store.impl.blobPath(key, _completeBlob), mtime, mtime))
+		}
 
 		// reset the access time for d
 		dF, err := store.ScopeComplete().Open(dKey)
