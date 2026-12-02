@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -409,4 +410,41 @@ func TestIsNetworkError(t *testing.T) {
 			require.Equal(t, tt.wantNetworkErr, IsNetworkError(tt.giveErr))
 		})
 	}
+}
+
+type closeRecorder struct {
+	io.Reader
+	closed bool
+}
+
+func (c *closeRecorder) Close() error {
+	c.closed = true
+	return nil
+}
+
+func TestSendRetryClosesDiscardedResponseBodies(t *testing.T) {
+	require := require.New(t)
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	transport := mockhttputil.NewMockRoundTripper(ctrl)
+
+	var bodies []*closeRecorder
+	for _, status := range []int{503, 503, 200} {
+		resp := newResponse(status)
+		body := &closeRecorder{Reader: resp.Body}
+		resp.Body = body
+		bodies = append(bodies, body)
+		transport.EXPECT().RoundTrip(gomock.Any()).Return(resp, nil)
+	}
+
+	_, err := Get(
+		_testURL,
+		SendRetry(RetryBackoff(backoff.WithMaxRetries(backoff.NewConstantBackOff(0), 2))),
+		SendTransport(transport))
+	require.NoError(err)
+	require.True(bodies[0].closed)
+	require.True(bodies[1].closed)
+	require.False(bodies[2].closed)
 }
