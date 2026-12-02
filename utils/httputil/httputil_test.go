@@ -422,31 +422,28 @@ func (c *closeRecorder) Close() error {
 	return nil
 }
 
-type roundTripperFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
 func TestSendRetryClosesDiscardedResponseBodies(t *testing.T) {
 	require := require.New(t)
 
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	transport := mockhttputil.NewMockRoundTripper(ctrl)
+
 	var bodies []*closeRecorder
-	transport := roundTripperFunc(func(*http.Request) (*http.Response, error) {
-		resp := newResponse(http.StatusServiceUnavailable)
-		if len(bodies) == 2 {
-			resp = newResponse(http.StatusOK)
-		}
+	for _, status := range []int{503, 503, 200} {
+		resp := newResponse(status)
 		body := &closeRecorder{Reader: resp.Body}
-		bodies = append(bodies, body)
 		resp.Body = body
-		return resp, nil
-	})
+		bodies = append(bodies, body)
+		transport.EXPECT().RoundTrip(gomock.Any()).Return(resp, nil)
+	}
 
 	_, err := Get(
 		_testURL,
 		SendRetry(RetryBackoff(backoff.WithMaxRetries(backoff.NewConstantBackOff(0), 2))),
 		SendTransport(transport))
 	require.NoError(err)
-	require.Len(bodies, 3)
 	require.True(bodies[0].closed)
 	require.True(bodies[1].closed)
 	require.False(bodies[2].closed)
