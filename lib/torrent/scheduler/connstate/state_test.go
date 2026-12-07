@@ -71,6 +71,45 @@ func TestStateBlacklistSnapshot(t *testing.T) {
 	require.Equal(expected, s.BlacklistSnapshot())
 }
 
+func TestStateBlacklistSnapshotSkipsExpiredEntries(t *testing.T) {
+	require := require.New(t)
+
+	config := Config{
+		BlacklistDuration: 30 * time.Second,
+	}
+	clk := clock.NewMock()
+	s := testState(config, clk)
+
+	require.NoError(s.Blacklist(core.PeerIDFixture(), core.InfoHashFixture()))
+
+	clk.Add(config.BlacklistDuration + 1)
+
+	require.Empty(s.BlacklistSnapshot())
+}
+
+func TestStateBlacklistDeletesExpiredEntries(t *testing.T) {
+	require := require.New(t)
+
+	config := Config{
+		BlacklistDuration: 30 * time.Second,
+	}
+	clk := clock.NewMock()
+	s := testState(config, clk)
+
+	for i := 0; i < 10; i++ {
+		require.NoError(s.Blacklist(core.PeerIDFixture(), core.InfoHashFixture()))
+	}
+
+	clk.Add(config.BlacklistDuration + 1)
+
+	p := core.PeerIDFixture()
+	h := core.InfoHashFixture()
+	require.NoError(s.Blacklist(p, h))
+
+	require.Equal(1, len(s.blacklist))
+	require.True(s.Blacklisted(p, h))
+}
+
 func TestStateClearBlacklist(t *testing.T) {
 	require := require.New(t)
 
