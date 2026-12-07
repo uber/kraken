@@ -28,13 +28,9 @@ RUN apt-get clean \
        nginx \
        sudo \
        procps \
+       redis-server \
    ) \
  && rm -rf /var/lib/apt/lists/*
-
-# Install redis.
-ADD http://download.redis.io/redis-stable.tar.gz /tmp/redis-stable.tar.gz
-RUN tar -xvzf /tmp/redis-stable.tar.gz -C /tmp
-RUN cd /tmp/redis-stable && make install
 
 RUN mkdir -p -m 777 /var/log/kraken/kraken-build-index
 RUN mkdir -p -m 777 /var/log/kraken/kraken-origin
