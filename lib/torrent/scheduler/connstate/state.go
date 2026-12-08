@@ -90,6 +90,9 @@ type State struct {
 
 	// All blacklisted conns. These do not count towards conn capacity.
 	blacklist map[connKey]*blacklistEntry
+
+	// When the expired blacklist entries were last deleted.
+	lastBlacklistSweep time.Time
 }
 
 // New creates a new State.
@@ -181,8 +184,16 @@ func (s *State) ClearBlacklist(h core.InfoHash) {
 // blacklisted. Otherwise only ClearBlacklist deletes entries, and the
 // scheduler calls it when a torrent completes, so the entries of conns which
 // close after that would stay until the torrent is added again.
+//
+// It scans the blacklist at most once per BlacklistDuration, so a burst of
+// blacklisted conns does not rescan every entry each time. The blacklist then
+// holds at most the entries of the last two BlacklistDurations.
 func (s *State) deleteExpiredBlacklistEntries() {
 	now := s.clk.Now()
+	if now.Sub(s.lastBlacklistSweep) < s.config.BlacklistDuration {
+		return
+	}
+	s.lastBlacklistSweep = now
 	for k, e := range s.blacklist {
 		if !e.Blacklisted(now) {
 			delete(s.blacklist, k)

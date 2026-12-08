@@ -110,6 +110,42 @@ func TestStateBlacklistDeletesExpiredEntries(t *testing.T) {
 	require.True(s.Blacklisted(p, h))
 }
 
+func TestStateBlacklistDeletesExpiredEntriesOncePerBlacklistDuration(t *testing.T) {
+	require := require.New(t)
+
+	config := Config{
+		BlacklistDuration: 30 * time.Second,
+	}
+	clk := clock.NewMock()
+	s := testState(config, clk)
+
+	blacklist := func() {
+		require.NoError(s.Blacklist(core.PeerIDFixture(), core.InfoHashFixture()))
+	}
+
+	// The first call deletes the expired entries, so the next deletion is
+	// due one BlacklistDuration later.
+	blacklist()
+	clk.Add(config.BlacklistDuration / 2)
+	blacklist()
+
+	// The first entry has expired and a deletion is due.
+	clk.Add(config.BlacklistDuration/2 + 1)
+	blacklist()
+	require.Equal(2, len(s.blacklist))
+
+	// The second entry has expired, but the last deletion was about half a
+	// BlacklistDuration ago, so the entry stays.
+	clk.Add(config.BlacklistDuration/2 + 1)
+	blacklist()
+	require.Equal(3, len(s.blacklist))
+
+	// A deletion is due again, and only the last two entries are left.
+	clk.Add(config.BlacklistDuration / 2)
+	blacklist()
+	require.Equal(2, len(s.blacklist))
+}
+
 func TestStateClearBlacklist(t *testing.T) {
 	require := require.New(t)
 
