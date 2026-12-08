@@ -16,6 +16,8 @@ package store
 import (
 	"errors"
 	"os"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -267,6 +269,68 @@ func TestCleanupManagerAggressive(t *testing.T) {
 	require.Equal(false, m.shouldAggro(op, config, func() (diskspaceutil.UsageInfo, error) {
 		return diskspaceutil.UsageInfo{}, errors.New("fake error")
 	}))
+}
+
+func TestCustomPolicyBasedCleanup(t *testing.T) {
+	const (
+		numFiles  = 20
+		fileSize  = 10
+		diskTotal = 1000
+	)
+	config := CleanupConfig{AggressiveLowerThreshold: 40}
+	byName := func(a, b fInfo) int { return strings.Compare(a.name, b.name) }
+
+	for name, tt := range map[string]struct {
+		giveUsedBytes uint64
+		wantDeleted   int
+	}{
+		"deletes the excess over the lower threshold": {
+			giveUsedBytes: 500, // 50%
+			wantDeleted:   10,
+		},
+		"deletes nothing when used bytes are below the lower threshold": {
+			giveUsedBytes: 300, // 30%
+			wantDeleted:   0,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			require := require.New(t)
+
+			clk := clock.NewMock()
+			m := newCleanupManager(clk, tally.NoopScope)
+			defer m.stop()
+
+			state, op, cleanup := fileOpFixture(clk)
+			defer cleanup()
+
+			var names []string
+			for range numFiles {
+				name := core.DigestFixture().Hex()
+				require.NoError(op.CreateFile(name, state, fileSize))
+				names = append(names, name)
+			}
+			slices.Sort(names)
+
+			usage, err := m.customPolicyBasedCleanup(
+				op, config, byName, func() (diskspaceutil.UsageInfo, error) {
+					return diskspaceutil.UsageInfo{
+						TotalBytes: diskTotal,
+						UsedBytes:  tt.giveUsedBytes,
+					}, nil
+				})
+			require.NoError(err)
+			require.Equal(int64(numFiles*fileSize), usage)
+
+			for i, name := range names {
+				_, err := op.GetFileStat(name)
+				if i < tt.wantDeleted {
+					require.True(os.IsNotExist(err))
+				} else {
+					require.NoError(err)
+				}
+			}
+		})
+	}
 }
 
 func TestCachedInAgentPolicy(t *testing.T) {
