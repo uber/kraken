@@ -244,7 +244,7 @@ func (m *cleanupManager) customPolicyBasedCleanup(op base.FileOp, config Cleanup
 
 	minBytes := dInfo.TotalBytes * uint64(config.AggressiveLowerThreshold) / 100
 
-	remainDeleteBytes := int64(dInfo.TotalBytes) - int64(minBytes)
+	remainDeleteBytes := int64(dInfo.UsedBytes) - int64(minBytes)
 	for _, file := range fInfos {
 		if remainDeleteBytes <= 0 {
 			break
