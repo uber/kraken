@@ -333,6 +333,76 @@ func TestCustomPolicyBasedCleanup(t *testing.T) {
 	}
 }
 
+func TestTTLBasedCleanupLowerThreshold(t *testing.T) {
+	const (
+		numFiles       = 20
+		fileSize       = 10
+		diskTotalBytes = 1000
+		ttl            = time.Hour
+	)
+
+	for name, tt := range map[string]struct {
+		giveLowerThreshold int
+		giveDiskUsedBytes  uint64
+		giveDiskUsageErr   error
+		wantDeleted        int
+	}{
+		"no lower threshold deletes all expired files": {
+			giveLowerThreshold: 0,
+			giveDiskUsedBytes:  500, // 50%
+			wantDeleted:        20,
+		},
+		"stops deleting at the lower threshold": {
+			giveLowerThreshold: 40,
+			giveDiskUsedBytes:  500, // 50%
+			wantDeleted:        10,
+		},
+		"deletes nothing when disk usage is below the lower threshold": {
+			giveLowerThreshold: 40,
+			giveDiskUsedBytes:  300, // 30%
+			wantDeleted:        0,
+		},
+		"ignores the lower threshold when disk usage is unavailable": {
+			giveLowerThreshold: 40,
+			giveDiskUsageErr:   errors.New("fake error"),
+			wantDeleted:        20,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			require := require.New(t)
+
+			clk := clock.NewMock()
+			clk.Set(time.Now())
+			m := newCleanupManager(clk, tally.NoopScope)
+			defer m.stop()
+
+			state, op, cleanup := fileOpFixture(clk)
+			defer cleanup()
+
+			for range numFiles {
+				name := core.DigestFixture().Hex()
+				require.NoError(op.CreateFile(name, state, fileSize))
+			}
+			clk.Add(ttl + 1)
+
+			scanned, err := m.ttlBasedCleanup(
+				op, ttl, ttl, tt.giveLowerThreshold,
+				func() (diskspaceutil.UsageInfo, error) {
+					return diskspaceutil.UsageInfo{
+						TotalBytes: diskTotalBytes,
+						UsedBytes:  tt.giveDiskUsedBytes,
+					}, tt.giveDiskUsageErr
+				})
+			require.NoError(err)
+			require.Equal(int64(numFiles*fileSize), scanned)
+
+			names, err := op.ListNames()
+			require.NoError(err)
+			require.Len(names, numFiles-tt.wantDeleted)
+		})
+	}
+}
+
 func TestCachedInAgentPolicy(t *testing.T) {
 	now := time.Now()
 	for name, tt := range map[string]struct {
