@@ -167,6 +167,35 @@ func TestAnnouceUnavailableOriginClusterCanStillProvidePeers(t *testing.T) {
 	require.Equal(peers, result)
 }
 
+func TestAnnounceErrorsWhenPeerStoreAndOriginClusterUnavailable(t *testing.T) {
+	require := require.New(t)
+
+	mocks, cleanup := newServerMocks(t, Config{})
+	defer cleanup()
+
+	addr, stop := testutil.StartServer(mocks.handler())
+	defer stop()
+
+	pctx := core.PeerContextFixture()
+	blob := core.NewBlobFixture()
+
+	client := newAnnounceClient(pctx, addr)
+
+	mocks.peerStore.EXPECT().UpdatePeer(
+		blob.MetaInfo.InfoHash(), core.PeerInfoFromContext(pctx, false)).Return(nil)
+	mocks.peerStore.EXPECT().GetPeers(
+		blob.MetaInfo.InfoHash(), gomock.Any()).Return(nil, errors.New("peer store down"))
+	mocks.originStore.EXPECT().GetOrigins(blob.Digest).Return(
+		nil, errors.New("origin cluster down"))
+
+	_, _, err := client.Announce(
+		blob.Digest, blob.MetaInfo.InfoHash(), false, announceclient.V2)
+	require.Error(err)
+	require.Contains(err.Error(), "no peers available")
+	require.Contains(err.Error(), "peer store down")
+	require.Contains(err.Error(), "origin cluster down")
+}
+
 func TestAnnounceRequestGetDigestBackwardsCompatibility(t *testing.T) {
 	d := core.DigestFixture()
 	h := core.InfoHashFixture()
