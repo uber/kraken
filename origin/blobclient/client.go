@@ -109,10 +109,10 @@ func (c *HTTPClient) Addr() string {
 }
 
 func (c *HTTPClient) CheckReadiness() error {
-	_, err := httputil.Get(
+	err := httputil.DiscardBody(httputil.Get(
 		fmt.Sprintf("http://%s/readiness", c.addr),
 		httputil.SendTimeout(5*time.Second),
-		httputil.SendTLS(c.tls))
+		httputil.SendTLS(c.tls)))
 	if err != nil {
 		return fmt.Errorf("origin not ready: %v", err)
 	}
@@ -183,10 +183,10 @@ func (c *HTTPClient) stat(namespace string, d core.Digest, local bool) (*core.Bl
 
 // DeleteBlob deletes the blob corresponding to d.
 func (c *HTTPClient) DeleteBlob(d core.Digest) error {
-	_, err := httputil.Delete(
+	err := httputil.DiscardBody(httputil.Delete(
 		fmt.Sprintf("http://%s/internal/blobs/%s", c.addr, d),
 		httputil.SendAcceptedCodes(http.StatusAccepted),
-		httputil.SendTLS(c.tls))
+		httputil.SendTLS(c.tls)))
 	return err
 }
 
@@ -289,10 +289,10 @@ func (c *HTTPClient) PrefetchBlob(namespace string, d core.Digest) error {
 // blob of d is not available yet, returns 202 httputil.StatusError, indicating
 // that the request should be retried later.
 func (c *HTTPClient) ReplicateToRemote(namespace string, d core.Digest, remoteDNS string) error {
-	_, err := httputil.Post(
+	err := httputil.DiscardBody(httputil.Post(
 		fmt.Sprintf("http://%s/namespace/%s/blobs/%s/remote/%s",
 			c.addr, url.PathEscape(namespace), d, remoteDNS),
-		httputil.SendTLS(c.tls))
+		httputil.SendTLS(c.tls)))
 	return err
 }
 
@@ -324,9 +324,9 @@ func (c *HTTPClient) GetMetaInfo(namespace string, d core.Digest) (*core.MetaInf
 // OverwriteMetaInfo overwrites existing metainfo for d with new metainfo
 // configured with pieceLength. Primarily intended for benchmarking purposes.
 func (c *HTTPClient) OverwriteMetaInfo(d core.Digest, pieceLength int64) error {
-	_, err := httputil.Post(
+	err := httputil.DiscardBody(httputil.Post(
 		fmt.Sprintf("http://%s/internal/blobs/%s/metainfo?piece_length=%d", c.addr, d, pieceLength),
-		httputil.SendTLS(c.tls))
+		httputil.SendTLS(c.tls)))
 	return err
 }
 
@@ -351,9 +351,9 @@ func (c *HTTPClient) GetPeerContext() (core.PeerContext, error) {
 func (c *HTTPClient) ForceCleanup(ttl time.Duration) error {
 	v := url.Values{}
 	v.Add("ttl_hr", strconv.Itoa(int(math.Ceil(float64(ttl)/float64(time.Hour)))))
-	_, err := httputil.Post(
+	err := httputil.DiscardBody(httputil.Post(
 		fmt.Sprintf("http://%s/forcecleanup?%s", c.addr, v.Encode()),
 		httputil.SendTimeout(2*time.Minute),
-		httputil.SendTLS(c.tls))
+		httputil.SendTLS(c.tls)))
 	return err
 }
