@@ -40,13 +40,13 @@ type Client interface {
 }
 
 type client struct {
-	ring hashring.PassiveRing
-	tls  *tls.Config
+	ring    hashring.PassiveRing
+	sendTLS httputil.SendOption
 }
 
 // New returns a new Client.
 func New(ring hashring.PassiveRing, tls *tls.Config) Client {
-	return &client{ring, tls}
+	return &client{ring, httputil.NewSendTLSTransport(tls)}
 }
 
 // Download returns the MetaInfo associated with name. Returns ErrNotFound if
@@ -68,7 +68,7 @@ func (c *client) Download(namespace string, d core.Digest) (*core.MetaInfo, erro
 				Clock:               backoff.SystemClock,
 			},
 			httputil.SendTimeout(10*time.Second),
-			httputil.SendTLS(c.tls))
+			c.sendTLS)
 		if err != nil {
 			if httputil.IsNetworkError(err) {
 				c.ring.Failed(addr)
