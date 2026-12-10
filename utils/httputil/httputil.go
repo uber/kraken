@@ -272,6 +272,20 @@ func SendTLS(config *tls.Config) SendOption {
 	}
 }
 
+// NewSendTLSTransport returns a SendTLSTransport option with a transport that
+// reuses connections, or a no-op option if config is nil. Create it once per
+// client, not per request.
+func NewSendTLSTransport(config *tls.Config) SendOption {
+	if config == nil {
+		return SendNoop()
+	}
+	return SendTLSTransport(&http.Transport{
+		TLSClientConfig:     config,
+		MaxIdleConnsPerHost: 100,
+		IdleConnTimeout:     30 * time.Second,
+	})
+}
+
 // SendTLSTransport sets the transport with TLS config for the HTTP client.
 func SendTLSTransport(transport http.RoundTripper) SendOption {
 	return func(o *sendOptions) {
