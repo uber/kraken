@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -287,6 +288,38 @@ func TestTLSTransportConnectionReuse(t *testing.T) {
 				require.NoError(resp.Body.Close())
 			}
 			require.Equal(tt.wantConns, conns.Load())
+		})
+	}
+}
+
+func TestTLSSessionResumption(t *testing.T) {
+	tests := []struct {
+		desc        string
+		option      func(*tls.Config) SendOption
+		wantResumed bool
+	}{
+		{"SendTLS does a full handshake per connection", SendTLS, false},
+		{"NewSendTLSTransport resumes sessions", NewSendTLSTransport, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.desc, func(t *testing.T) {
+			require := require.New(t)
+
+			var resumed atomic.Bool
+			addr, config, conns, stop := testutil.StartTLSServer(http.HandlerFunc(
+				func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Connection", "close")
+					resumed.Store(r.TLS.DidResume)
+				}))
+			defer stop()
+
+			opt := tt.option(config)
+			for i := 0; i < 2; i++ {
+				require.NoError(DiscardBody(Get("https://"+addr, opt)))
+			}
+			require.Equal(int32(2), conns.Load())
+			require.Equal(tt.wantResumed, resumed.Load())
+			require.Nil(config.ClientSessionCache)
 		})
 	}
 }
