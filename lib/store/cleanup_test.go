@@ -281,8 +281,9 @@ func TestCustomPolicyBasedCleanup(t *testing.T) {
 	byName := func(a, b fInfo) int { return strings.Compare(a.name, b.name) }
 
 	for name, tt := range map[string]struct {
-		giveUsedBytes uint64
-		wantDeleted   int
+		giveUsedBytes     uint64
+		giveReservedBytes uint64
+		wantDeleted       int
 	}{
 		"deletes the excess over the lower threshold": {
 			giveUsedBytes: 500, // 50%
@@ -291,6 +292,11 @@ func TestCustomPolicyBasedCleanup(t *testing.T) {
 		"deletes nothing when used bytes are below the lower threshold": {
 			giveUsedBytes: 300, // 30%
 			wantDeleted:   0,
+		},
+		"excludes reserved bytes from the lower threshold": {
+			giveUsedBytes:     500,
+			giveReservedBytes: 100, // usable is 900, so the 40% target is 360.
+			wantDeleted:       14,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -316,6 +322,7 @@ func TestCustomPolicyBasedCleanup(t *testing.T) {
 					return diskspaceutil.UsageInfo{
 						TotalBytes: diskTotal,
 						UsedBytes:  tt.giveUsedBytes,
+						FreeBytes:  diskTotal - tt.giveUsedBytes - tt.giveReservedBytes,
 					}, nil
 				})
 			require.NoError(err)
@@ -344,6 +351,7 @@ func TestTTLBasedCleanupLowerThreshold(t *testing.T) {
 	for name, tt := range map[string]struct {
 		giveLowerThreshold int
 		giveDiskUsedBytes  uint64
+		giveReservedBytes  uint64
 		giveDiskUsageErr   error
 		wantDeleted        int
 	}{
@@ -361,6 +369,12 @@ func TestTTLBasedCleanupLowerThreshold(t *testing.T) {
 			giveLowerThreshold: 40,
 			giveDiskUsedBytes:  300, // 30%
 			wantDeleted:        0,
+		},
+		"excludes reserved bytes from the lower threshold": {
+			giveLowerThreshold: 40,
+			giveDiskUsedBytes:  500,
+			giveReservedBytes:  100, // usable is 900, so the 40% target is 360.
+			wantDeleted:        14,
 		},
 		"ignores the lower threshold when disk usage is unavailable": {
 			giveLowerThreshold: 40,
@@ -391,6 +405,7 @@ func TestTTLBasedCleanupLowerThreshold(t *testing.T) {
 					return diskspaceutil.UsageInfo{
 						TotalBytes: diskTotalBytes,
 						UsedBytes:  tt.giveDiskUsedBytes,
+						FreeBytes:  diskTotalBytes - tt.giveDiskUsedBytes - tt.giveReservedBytes,
 					}, tt.giveDiskUsageErr
 				})
 			require.NoError(err)
