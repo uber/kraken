@@ -30,6 +30,7 @@ import (
 
 	"github.com/uber/kraken/core"
 	mockhttputil "github.com/uber/kraken/mocks/utils/httputil"
+	"github.com/uber/kraken/utils/testutil"
 )
 
 const _testURL = "http://localhost:0/test"
@@ -166,6 +167,31 @@ func TestSendRetryWithCodes(t *testing.T) {
 	require.True(ok)
 	require.Equal(404, statusErr.Status) // Last code returned.
 	require.InDelta(400*time.Millisecond, time.Since(start), float64(50*time.Millisecond))
+}
+
+func TestDiscardBody(t *testing.T) {
+	tests := []struct {
+		desc      string
+		handle    func(*http.Response, error) error
+		wantConns int32
+	}{
+		{"unclosed body", func(*http.Response, error) error { return nil }, 3},
+		{"discarded body", DiscardBody, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.desc, func(t *testing.T) {
+			require := require.New(t)
+
+			addr, config, conns, stop := testutil.StartTLSServer(okHandler(t))
+			defer stop()
+
+			transport := NewSendTLSTransport(config)
+			for i := 0; i < 3; i++ {
+				require.NoError(tt.handle(Get("https://"+addr, transport)))
+			}
+			require.Equal(tt.wantConns, conns.Load())
+		})
+	}
 }
 
 func TestPollAccepted(t *testing.T) {

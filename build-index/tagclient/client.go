@@ -72,26 +72,26 @@ func NewSingleClient(addr string, config *tls.Config) Client {
 }
 
 func (c *singleClient) CheckReadiness() error {
-	_, err := httputil.Get(
+	err := httputil.DiscardBody(httputil.Get(
 		fmt.Sprintf("http://%s/readiness", c.addr),
 		httputil.SendTimeout(5*time.Second),
-		httputil.SendTLS(c.tls))
+		httputil.SendTLS(c.tls)))
 	return err
 }
 
 func (c *singleClient) Put(tag string, d core.Digest) error {
-	_, err := httputil.Put(
+	err := httputil.DiscardBody(httputil.Put(
 		fmt.Sprintf("http://%s/tags/%s/digest/%s", c.addr, url.PathEscape(tag), d.String()),
 		httputil.SendTimeout(30*time.Second),
-		httputil.SendTLS(c.tls))
+		httputil.SendTLS(c.tls)))
 	return err
 }
 
 func (c *singleClient) PutAndReplicate(tag string, d core.Digest) error {
-	_, err := httputil.Put(
+	err := httputil.DiscardBody(httputil.Put(
 		fmt.Sprintf("http://%s/tags/%s/digest/%s?replicate=true", c.addr, url.PathEscape(tag), d.String()),
 		httputil.SendTimeout(30*time.Second),
-		httputil.SendTLS(c.tls))
+		httputil.SendTLS(c.tls)))
 	return err
 }
 
@@ -119,10 +119,10 @@ func (c *singleClient) Get(tag string) (core.Digest, error) {
 }
 
 func (c *singleClient) Has(tag string) (bool, error) {
-	_, err := httputil.Head(
+	err := httputil.DiscardBody(httputil.Head(
 		fmt.Sprintf("http://%s/tags/%s", c.addr, url.PathEscape(tag)),
 		httputil.SendTimeout(10*time.Second),
-		httputil.SendTLS(c.tls))
+		httputil.SendTLS(c.tls)))
 	if err != nil {
 		if httputil.IsNotFound(err) {
 			return false, nil
@@ -224,10 +224,10 @@ type ReplicateRequest struct {
 }
 
 func (c *singleClient) Replicate(tag string) error {
-	_, err := httputil.Post(
+	err := httputil.DiscardBody(httputil.Post(
 		fmt.Sprintf("http://%s/remotes/tags/%s", c.addr, url.PathEscape(tag)),
 		httputil.SendTimeout(15*time.Second),
-		httputil.SendTLS(c.tls))
+		httputil.SendTLS(c.tls)))
 	return err
 }
 
@@ -244,14 +244,14 @@ func (c *singleClient) DuplicateReplicate(
 	if err != nil {
 		return fmt.Errorf("json marshal: %s", err)
 	}
-	_, err = httputil.Post(
+	err = httputil.DiscardBody(httputil.Post(
 		fmt.Sprintf(
 			"http://%s/internal/duplicate/remotes/tags/%s/digest/%s",
 			c.addr, url.PathEscape(tag), d.String()),
 		httputil.SendBody(bytes.NewReader(b)),
 		httputil.SendTimeout(10*time.Second),
 		httputil.SendRetry(),
-		httputil.SendTLS(c.tls))
+		httputil.SendTLS(c.tls)))
 	return err
 }
 
@@ -265,14 +265,14 @@ func (c *singleClient) DuplicatePut(tag string, d core.Digest, delay time.Durati
 	if err != nil {
 		return fmt.Errorf("json marshal: %s", err)
 	}
-	_, err = httputil.Put(
+	err = httputil.DiscardBody(httputil.Put(
 		fmt.Sprintf(
 			"http://%s/internal/duplicate/tags/%s/digest/%s",
 			c.addr, url.PathEscape(tag), d.String()),
 		httputil.SendBody(bytes.NewReader(b)),
 		httputil.SendTimeout(10*time.Second),
 		httputil.SendRetry(),
-		httputil.SendTLS(c.tls))
+		httputil.SendTLS(c.tls)))
 	return err
 }
 
