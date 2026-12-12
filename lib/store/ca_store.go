@@ -105,8 +105,8 @@ func newCAStore(config CAStoreConfig, stats tally.Scope, clk clock.Clock) (*CASt
 	}
 
 	cleanup := newCleanupManager(clk, stats)
-	cleanup.addJob("upload", config.UploadCleanup, uploadStore.newFileOp())
-	cleanup.addJob("cache", config.CacheCleanup, cacheStore.newFileOp())
+	cleanup.addJob("upload", config.UploadCleanup, uploadStore.newFileOp(), cachedInAgentPolicy)
+	cleanup.addJob("cache", config.CacheCleanup, cacheStore.newFileOp(), cachedInAgentPolicy)
 
 	cas := &CAStore{
 		config:      config,
