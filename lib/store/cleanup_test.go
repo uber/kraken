@@ -68,7 +68,7 @@ func TestCleanupManagerAddJob(t *testing.T) {
 		Interval: time.Second,
 		TTI:      time.Second,
 	}
-	m.addJob("test_cleanup", config, op)
+	m.addJob("test_cleanup", config, op, nil /* policy */)
 
 	name := "test_file"
 
@@ -258,17 +258,28 @@ func TestCleanupManagerAggressive(t *testing.T) {
 	_, op, cleanup := fileOpFixture(clk)
 	defer cleanup()
 
-	require.True(m.shouldAggro(op, config, func() (diskspaceutil.UsageInfo, error) {
+	m.diskUsage = func() (diskspaceutil.UsageInfo, error) {
 		return diskspaceutil.UsageInfo{Util: 90}, nil
-	}))
+	}
+	require.True(m.shouldAggro(op, config))
 
-	require.Equal(false, m.shouldAggro(op, config, func() (diskspaceutil.UsageInfo, error) {
+	m.diskUsage = func() (diskspaceutil.UsageInfo, error) {
 		return diskspaceutil.UsageInfo{Util: 60}, nil
-	}))
+	}
+	require.Equal(false, m.shouldAggro(op, config))
 
-	require.Equal(false, m.shouldAggro(op, config, func() (diskspaceutil.UsageInfo, error) {
+	m.diskUsage = func() (diskspaceutil.UsageInfo, error) {
 		return diskspaceutil.UsageInfo{}, errors.New("fake error")
-	}))
+	}
+	require.Equal(false, m.shouldAggro(op, config))
+}
+
+func notReachedCount(scope tally.TestScope) int64 {
+	const key = "aggro_gc_lower_threshold_not_reached+module=storecleanup"
+	if c, ok := scope.Snapshot().Counters()[key]; ok {
+		return c.Value()
+	}
+	return 0
 }
 
 func TestCustomPolicyBasedCleanup(t *testing.T) {
@@ -281,9 +292,10 @@ func TestCustomPolicyBasedCleanup(t *testing.T) {
 	byName := func(a, b fInfo) int { return strings.Compare(a.name, b.name) }
 
 	for name, tt := range map[string]struct {
-		giveUsedBytes     uint64
-		giveReservedBytes uint64
-		wantDeleted       int
+		giveUsedBytes       uint64
+		giveReservedBytes   uint64
+		wantDeleted         int
+		wantNotReachedCount int64
 	}{
 		"deletes the excess over the lower threshold": {
 			giveUsedBytes: 500, // 50%
@@ -298,13 +310,26 @@ func TestCustomPolicyBasedCleanup(t *testing.T) {
 			giveReservedBytes: 100, // usable is 900, so the 40% target is 360.
 			wantDeleted:       14,
 		},
+		"emits the lower threshold not reached metric when deleting every file is not enough": {
+			giveUsedBytes:       900, // 90%
+			wantDeleted:         numFiles,
+			wantNotReachedCount: 1,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			require := require.New(t)
 
 			clk := clock.NewMock()
-			m := newCleanupManager(clk, tally.NoopScope)
+			scope := tally.NewTestScope("", nil)
+			m := newCleanupManager(clk, scope)
 			defer m.stop()
+			m.diskUsage = func() (diskspaceutil.UsageInfo, error) {
+				return diskspaceutil.UsageInfo{
+					TotalBytes: diskTotal,
+					UsedBytes:  tt.giveUsedBytes,
+					FreeBytes:  diskTotal - tt.giveUsedBytes - tt.giveReservedBytes,
+				}, nil
+			}
 
 			state, op, cleanup := fileOpFixture(clk)
 			defer cleanup()
@@ -317,14 +342,7 @@ func TestCustomPolicyBasedCleanup(t *testing.T) {
 			}
 			slices.Sort(names)
 
-			usage, err := m.customPolicyBasedCleanup(
-				op, config, byName, func() (diskspaceutil.UsageInfo, error) {
-					return diskspaceutil.UsageInfo{
-						TotalBytes: diskTotal,
-						UsedBytes:  tt.giveUsedBytes,
-						FreeBytes:  diskTotal - tt.giveUsedBytes - tt.giveReservedBytes,
-					}, nil
-				})
+			usage, err := m.customPolicyBasedCleanup(op, config, byName)
 			require.NoError(err)
 			require.Equal(int64(numFiles*fileSize), usage)
 
@@ -336,6 +354,215 @@ func TestCustomPolicyBasedCleanup(t *testing.T) {
 					require.NoError(err)
 				}
 			}
+			require.Equal(tt.wantNotReachedCount, notReachedCount(scope))
+		})
+	}
+}
+
+func TestCustomPolicyBasedCleanupLRUEvictsLeastRecentlyAccessed(t *testing.T) {
+	require := require.New(t)
+
+	const (
+		numFiles  = 20
+		fileSize  = 10
+		diskTotal = 1000
+	)
+	config := CleanupConfig{AggressiveLowerThreshold: 40}
+
+	clk := clock.NewMock()
+	clk.Set(time.Now())
+	m := newCleanupManager(clk, tally.NoopScope)
+	defer m.stop()
+	m.diskUsage = func() (diskspaceutil.UsageInfo, error) {
+		return diskspaceutil.UsageInfo{
+			TotalBytes: diskTotal,
+			UsedBytes:  500,
+			FreeBytes:  diskTotal - 500,
+		}, nil
+	}
+
+	state, op, cleanup := fileOpFixture(clk)
+	defer cleanup()
+
+	var names []string
+	for range numFiles {
+		name := core.DigestFixture().Hex()
+		require.NoError(op.CreateFile(name, state, fileSize))
+		names = append(names, name)
+		clk.Add(time.Second)
+	}
+
+	// Reading the oldest file long after it was created makes it the most
+	// recently accessed.
+	clk.Add(10 * time.Minute)
+	r, err := op.GetFileReader(names[0], 0)
+	require.NoError(err)
+	require.NoError(r.Close())
+
+	_, err = m.customPolicyBasedCleanup(op, config, lruPolicy)
+	require.NoError(err)
+
+	// Used bytes are 50% of the disk and the lower threshold is 40%, so 100
+	// bytes must be freed. At 10 bytes per file, that is the 10 least recently
+	// accessed files, which skips the file that was read.
+	_, err = op.GetFileStat(names[0])
+	require.NoError(err)
+	for _, name := range names[1:11] {
+		_, err := op.GetFileStat(name)
+		require.True(os.IsNotExist(err))
+	}
+	for _, name := range names[11:] {
+		_, err := op.GetFileStat(name)
+		require.NoError(err)
+	}
+}
+
+func TestCustomPolicyBasedCleanupAggressiveMinIdle(t *testing.T) {
+	const (
+		numOld    = 10
+		numRecent = 10
+		fileSize  = 10
+		diskTotal = 1000
+	)
+
+	for name, tt := range map[string]struct {
+		giveMinIdle         time.Duration
+		giveUsedBytes       uint64
+		wantDeleted         int
+		wantNotReachedCount int64
+	}{
+		"no minimum idle deletes recent files too": {
+			giveMinIdle:         0,
+			giveUsedBytes:       900, // 90%, 500 bytes to free but only 200 exist.
+			wantDeleted:         numOld + numRecent,
+			wantNotReachedCount: 1, // All files are gone and the lower threshold is still not reached.
+		},
+		"keeps recent files and counts the lower threshold as not reached": {
+			giveMinIdle:         30 * time.Minute,
+			giveUsedBytes:       900, // 90%
+			wantDeleted:         numOld,
+			wantNotReachedCount: 1,
+		},
+		"stops at the lower threshold before reaching recent files": {
+			giveMinIdle:   30 * time.Minute,
+			giveUsedBytes: 450, // 45%, 50 bytes to free.
+			wantDeleted:   5,
+		},
+		"deletes nothing when used bytes are below the lower threshold": {
+			giveMinIdle:   30 * time.Minute,
+			giveUsedBytes: 300, // 30%
+			wantDeleted:   0,
+		},
+		"keeps everything when all files are recent": {
+			giveMinIdle:         2 * time.Hour,
+			giveUsedBytes:       900, // 90%
+			wantDeleted:         0,
+			wantNotReachedCount: 1,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			require := require.New(t)
+
+			clk := clock.NewMock()
+			clk.Set(time.Now())
+			scope := tally.NewTestScope("", nil)
+			m := newCleanupManager(clk, scope)
+			defer m.stop()
+			m.diskUsage = func() (diskspaceutil.UsageInfo, error) {
+				return diskspaceutil.UsageInfo{
+					TotalBytes: diskTotal,
+					UsedBytes:  tt.giveUsedBytes,
+					FreeBytes:  diskTotal - tt.giveUsedBytes,
+				}, nil
+			}
+
+			state, op, cleanup := fileOpFixture(clk)
+			defer cleanup()
+
+			// Old files are created first, so they are also accessed first.
+			var names []string
+			create := func(n int) {
+				for range n {
+					name := core.DigestFixture().Hex()
+					require.NoError(op.CreateFile(name, state, fileSize))
+					names = append(names, name)
+					clk.Add(time.Second)
+				}
+			}
+			create(numOld)
+			clk.Add(time.Hour)
+			create(numRecent)
+
+			config := CleanupConfig{
+				AggressiveLowerThreshold: 40,
+				AggressiveMinIdle:        tt.giveMinIdle,
+			}
+			_, err := m.customPolicyBasedCleanup(op, config, lruPolicy)
+			require.NoError(err)
+
+			for i, name := range names {
+				_, err := op.GetFileStat(name)
+				if i < tt.wantDeleted {
+					require.True(os.IsNotExist(err))
+				} else {
+					require.NoError(err)
+				}
+			}
+			require.Equal(tt.wantNotReachedCount, notReachedCount(scope))
+		})
+	}
+}
+
+func TestLRUPolicy(t *testing.T) {
+	now := time.Now()
+
+	for name, tt := range map[string]struct {
+		giveLeft  fInfo
+		giveRight fInfo
+		want      int
+	}{
+		"left accessed less recently": {
+			giveLeft:  fInfo{accessTime: now.Add(-time.Minute)},
+			giveRight: fInfo{accessTime: now},
+			want:      -1,
+		},
+		"left accessed more recently": {
+			giveLeft:  fInfo{accessTime: now},
+			giveRight: fInfo{accessTime: now.Add(-time.Minute)},
+			want:      1,
+		},
+		"accessed and downloaded at the same time": {
+			giveLeft:  fInfo{accessTime: now, downloadTime: now},
+			giveRight: fInfo{accessTime: now, downloadTime: now},
+			want:      0,
+		},
+		"accessed at the same time, left downloaded earlier": {
+			giveLeft: fInfo{
+				accessTime:   now,
+				downloadTime: now.Add(-2 * time.Hour),
+			},
+			giveRight: fInfo{
+				accessTime:   now,
+				downloadTime: now.Add(-time.Hour),
+			},
+			want: -1,
+		},
+		"download time does not override access time": {
+			giveLeft: fInfo{
+				accessTime:   now,
+				downloadTime: now.Add(-2 * time.Hour),
+			},
+			giveRight: fInfo{
+				accessTime:   now.Add(-time.Minute),
+				downloadTime: now.Add(-time.Hour),
+			},
+			want: 1,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			require := require.New(t)
+			require.Equal(tt.want, lruPolicy(tt.giveLeft, tt.giveRight))
+			require.Equal(-tt.want, lruPolicy(tt.giveRight, tt.giveLeft))
 		})
 	}
 }
@@ -389,6 +616,13 @@ func TestTTLBasedCleanupLowerThreshold(t *testing.T) {
 			clk.Set(time.Now())
 			m := newCleanupManager(clk, tally.NoopScope)
 			defer m.stop()
+			m.diskUsage = func() (diskspaceutil.UsageInfo, error) {
+				return diskspaceutil.UsageInfo{
+					TotalBytes: diskTotalBytes,
+					UsedBytes:  tt.giveDiskUsedBytes,
+					FreeBytes:  diskTotalBytes - tt.giveDiskUsedBytes - tt.giveReservedBytes,
+				}, tt.giveDiskUsageErr
+			}
 
 			state, op, cleanup := fileOpFixture(clk)
 			defer cleanup()
@@ -399,15 +633,7 @@ func TestTTLBasedCleanupLowerThreshold(t *testing.T) {
 			}
 			clk.Add(ttl + 1)
 
-			scanned, err := m.ttlBasedCleanup(
-				op, ttl, ttl, tt.giveLowerThreshold,
-				func() (diskspaceutil.UsageInfo, error) {
-					return diskspaceutil.UsageInfo{
-						TotalBytes: diskTotalBytes,
-						UsedBytes:  tt.giveDiskUsedBytes,
-						FreeBytes:  diskTotalBytes - tt.giveDiskUsedBytes - tt.giveReservedBytes,
-					}, tt.giveDiskUsageErr
-				})
+			scanned, err := m.ttlBasedCleanup(op, ttl, ttl, tt.giveLowerThreshold)
 			require.NoError(err)
 			require.Equal(int64(numFiles*fileSize), scanned)
 
