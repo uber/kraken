@@ -11,6 +11,11 @@
   - [Passive Health Check](#passive-health-check)
 - [Configuring Storage Backend For Origin And Build-Index](#configuring-storage-backend-for-origin-and-build-index)
   - [Read-Only Registry Backend](#read-only-registry-backend)
+  - [Name Path](#name-path)
+  - [S3 Backend](#s3-backend)
+  - [GCS Backend](#gcs-backend)
+  - [HDFS Backend](#hdfs-backend)
+  - [Read-Only HTTP Backend](#read-only-http-backend)
   - [Bandwidth on Origin](#bandwidth-on-origin)
 
 # Examples
@@ -310,6 +315,92 @@ For simple local testing with an insecure registry (assuming it listens on `host
 >            client:
 >              disabled: true
 >```
+
+## Name Path
+
+The S3, GCS and HDFS backends store data under `root_directory`, which must be an absolute path. The `name_path` field is required and decides how a blob or tag name maps to a path under `root_directory`:
+
+- `sharded_docker_blob`: for blobs (origin). A digest `<hex>` is stored at `<root_directory>/docker/registry/v2/blobs/sha256/<first 2 chars of hex>/<hex>/data`, which is the Docker registry storage layout.
+- `docker_tag`: for tags (build-index). A tag `repo:tag` is stored at `<root_directory>/docker/registry/v2/repositories/<repo>/_manifests/tags/<tag>/current/link`, which is also the Docker registry storage layout.
+- `identity`: a name is stored at `<root_directory>/<name>`.
+
+Because the layouts match a Docker registry that uses the same storage, Kraken can read from that registry's bucket or directory directly.
+
+## S3 Backend
+
+The `s3` backend reads and writes blobs or tags in an S3 bucket. You can also use it with S3-compatible storage such as MinIO by setting `endpoint`. It supports download, upload and listing.
+
+Configuration fields:
+
+- `username` (required): selects credentials from the `auth.s3` section, as shown in the example above.
+- `region` (required): the AWS region of the bucket.
+- `bucket` (required): the bucket name.
+- `root_directory` (required): absolute path prefix inside the bucket.
+- `name_path` (required): see [Name Path](#name-path).
+- `endpoint`: custom S3 endpoint, for S3-compatible storage. When this is empty, the AWS default is used.
+- `disable_ssl`: use plain HTTP to talk to `endpoint`.
+- `force_path_style`: use path-style addressing (`<endpoint>/<bucket>/<key>`) instead of virtual-hosted style. This is usually needed for MinIO.
+- `upload_part_size` / `download_part_size`: multipart part size in bytes, 64MB by default.
+- `upload_concurrency` / `download_concurrency`: number of concurrent multipart workers, 10 by default.
+- `list_max_keys`: max keys returned per list page, 250 by default.
+- `buffer_guard`: max size of the in-memory buffer used when downloading to a destination that does not support random-access writes, 10MB by default.
+
+Credentials are configured under `auth.s3.<username>.s3`, using the fields `aws_access_key_id`, `aws_secret_access_key` and optionally `aws_session_token`.
+
+## GCS Backend
+
+The `gcs` backend reads and writes blobs or tags in a Google Cloud Storage bucket. It supports download, upload and listing.
+
+Configuration fields:
+
+- `username` (required): selects credentials from the `auth.gcs` section, as shown in the example above.
+- `bucket` (required): the bucket name.
+- `root_directory` (required): absolute path prefix inside the bucket.
+- `name_path` (required): see [Name Path](#name-path).
+- `upload_part_size`: upload chunk size in bytes, 64MB by default.
+- `list_max_keys`: max keys returned per list page, 250 by default.
+- `buffer_guard`: max size of the in-memory download buffer, 10MB by default.
+
+Credentials are configured under `auth.gcs.<username>.gcs.access_blob`. The value is the JSON content of a service account key.
+
+## HDFS Backend
+
+The `hdfs` backend reads and writes blobs or tags in HDFS through the WebHDFS REST API. It supports download, upload and listing, but listing does not support pagination. Uploads are first written to a scratch directory, then moved to their final path, so a partial upload never shows up as a complete blob.
+
+>origin.yaml
+>```yaml
+>backends:
+>  - namespace: .*
+>    backend:
+>      hdfs:
+>        namenodes:
+>          - namenode1:50070
+>          - namenode2:50070
+>        username: kraken
+>        root_directory: /infra/dockerRegistry/
+>        name_path: sharded_docker_blob
+>```
+
+Configuration fields:
+
+- `namenodes` (required): list of `host:port` WebHDFS addresses. They are tried in order until one succeeds. Requests are sent over plain HTTP.
+- `username`: sent as the WebHDFS `user.name` parameter.
+- `root_directory`: absolute path prefix, `/infra/dockerRegistry/` by default.
+- `name_path` (required): see [Name Path](#name-path).
+- `upload_directory`: scratch directory for uploads, relative to `root_directory`, `_uploads` by default.
+- `list_concurrency`: number of goroutines used for listing, 16 by default.
+- `webhdfs.buffer_size`: transfer block size, 64MB by default.
+- `webhdfs.buffer_guard`: max size of the in-memory buffer used when uploading from a source that is not seekable, 10MB by default.
+
+## Read-Only HTTP Backend
+
+The `http` backend downloads blobs from a generic HTTP server. It is read-only: uploads and listing return "not supported". Stat always succeeds, so the existence of a blob is only checked when it is downloaded.
+
+Configuration fields:
+
+- `download_url`: URL with a single `%s` format specifier, which is replaced with the blob name (the sha256 hex digest for blobs). For example: `http://test-domain:9000/download?sha256=%s`. A 404 response is treated as "blob not found".
+- `download_timeout`: timeout for each download request, 180s by default.
+- `download_backoff`: retry settings for failed downloads. Retries are off unless `enabled: true` is set. When retries are on, the defaults are `initial_interval: 2s`, `randomization_factor: 0.05`, `multiplier: 2`, `max_interval: 30s` and `max_retries: 5`.
 
 ## Bandwidth on Origin
 
