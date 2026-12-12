@@ -14,6 +14,7 @@
 package store
 
 import (
+	"cmp"
 	"fmt"
 	"os"
 	"slices"
@@ -31,13 +32,26 @@ import (
 
 // CleanupConfig defines configuration for periodically cleaning up idle files.
 type CleanupConfig struct {
-	Disabled                 bool          `yaml:"disabled"`
-	Interval                 time.Duration `yaml:"interval"`                   // How often cleanup runs.
-	TTI                      time.Duration `yaml:"tti"`                        // Time to idle based on last access time.
-	TTL                      time.Duration `yaml:"ttl"`                        // Time to live regardless of access. If 0, disables TTL.
-	AggressiveThreshold      int           `yaml:"aggressive_threshold"`       // The disk util threshold to trigger aggressive cleanup. If 0, disables aggressive cleanup.
-	AggressiveTTL            time.Duration `yaml:"aggressive_ttL"`             // Time to live regardless of access if aggressive cleanup is triggered.
-	AggressiveLowerThreshold int           `yaml:"aggressive_lower_threshold"` // The lower disk util threshold in percent, below which aggressive cleanup will stop. If 0, no lower threshold.
+	// Whether cleanup is disabled.
+	Disabled bool `yaml:"disabled"`
+	// How often cleanup runs.
+	Interval time.Duration `yaml:"interval"`
+	// Time to idle based on last access time.
+	TTI time.Duration `yaml:"tti"`
+	// Time to live regardless of access. If 0, disables TTL.
+	TTL time.Duration `yaml:"ttl"`
+	// The disk util threshold to trigger aggressive cleanup. If 0, disables
+	// aggressive cleanup.
+	AggressiveThreshold int `yaml:"aggressive_threshold"`
+	// Time to live regardless of access if aggressive cleanup is triggered.
+	AggressiveTTL time.Duration `yaml:"aggressive_ttL"`
+	// The lower disk util threshold in percent, below which aggressive cleanup
+	// will stop. If 0, no lower threshold.
+	AggressiveLowerThreshold int `yaml:"aggressive_lower_threshold"`
+	// Minimum idle time before threshold-based aggressive cleanup can evict a
+	// file. If 0, no minimum. Access times are persisted at most every 5
+	// minutes, so account for lag when setting this.
+	AggressiveMinIdle time.Duration `yaml:"aggressive_min_idle"`
 }
 
 type (
@@ -82,8 +96,10 @@ func newCleanupManager(clk clock.Clock, stats tally.Scope) *cleanupManager {
 
 // addJob starts a background cleanup task which removes idle files from op based
 // on the settings in config. op must set the desired states to clean before addJob
-// is called.
-func (m *cleanupManager) addJob(tag string, config CleanupConfig, op base.FileOp) {
+// is called. policy orders files for deletion during aggressive cleanup.
+func (m *cleanupManager) addJob(
+	tag string, config CleanupConfig, op base.FileOp, policy func(a, b fInfo) int) {
+
 	config = config.applyDefaults()
 	if config.Disabled {
 		log.Warnf("Cleanup disabled for %s", op)
@@ -106,7 +122,7 @@ func (m *cleanupManager) addJob(tag string, config CleanupConfig, op base.FileOp
 			select {
 			case <-ticker.C:
 				log.Debugf("Performing cleanup of %s", op)
-				usage, err := m.cleanup(op, config, cachedInAgentPolicy)
+				usage, err := m.cleanup(op, config, policy)
 				if err != nil {
 					log.Errorf("Error scanning %s: %s", op, err)
 				}
@@ -128,6 +144,15 @@ type fInfo struct {
 	accessTime   time.Time
 	downloadTime time.Time
 	size         int64
+}
+
+// lruPolicy discards the least recently accessed files first, and the earliest
+// downloaded among files accessed at the same time.
+// lruPolicy is passed to [slices.SortFunc].
+func lruPolicy(left, right fInfo) int {
+	return cmp.Or(
+		left.accessTime.Compare(right.accessTime),
+		left.downloadTime.Compare(right.downloadTime))
 }
 
 // cachedInAgentPolicy is a custom cleanup policy that prioritizes discarding blobs already distributed to agents.
@@ -183,6 +208,7 @@ func forSureInAgent(f fInfo) bool {
 //  2. aggressive cleanup - triggered on high disk usage. By default, it is ttl- and threshold-based.
 //     However, it can also be custom policy- and threshold-based, when a `customPolicy` and a `config.AggressiveLowerThreshold` are provided.
 //     Then the cache is cleaned until the lower threshold is reached, prioritizing blobs for deletion based on the `customPolicy`, which is a fn passed to [slices.SortFunc].
+//     Blobs idle for less than `config.AggressiveMinIdle` are never deleted, even if the lower threshold is not reached.
 func (m *cleanupManager) cleanup(op base.FileOp, config CleanupConfig, customPolicy func(a, b fInfo) int) (usage int64, err error) {
 	shouldAggro := m.shouldAggro(op, config, diskspaceutil.Usage)
 	customPolicyBasedCleanup := shouldAggro && customPolicy != nil && config.AggressiveLowerThreshold != 0
@@ -246,9 +272,13 @@ func (m *cleanupManager) customPolicyBasedCleanup(op base.FileOp, config Cleanup
 	minBytes := usableBytes * uint64(config.AggressiveLowerThreshold) / 100
 
 	remainDeleteBytes := int64(dInfo.UsedBytes) - int64(minBytes)
+	now := m.clk.Now()
 	for _, file := range fInfos {
 		if remainDeleteBytes <= 0 {
 			break
+		}
+		if config.AggressiveMinIdle != 0 && now.Sub(file.accessTime) < config.AggressiveMinIdle {
+			continue
 		}
 		err := op.DeleteFile(file.name)
 		if err != nil && err != base.ErrFilePersisted {
@@ -257,6 +287,9 @@ func (m *cleanupManager) customPolicyBasedCleanup(op base.FileOp, config Cleanup
 		if err == nil {
 			remainDeleteBytes -= file.size
 		}
+	}
+	if remainDeleteBytes > 0 {
+		m.stats.Counter("aggro_gc_lower_threshold_not_reached").Inc(1)
 	}
 	return totalUsage, nil
 }

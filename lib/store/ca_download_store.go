@@ -54,11 +54,13 @@ func NewCADownloadStore(config CADownloadStoreConfig, stats tally.Scope) (*CADow
 	cleanup.addJob(
 		"download",
 		config.DownloadCleanup,
-		backend.NewFileOp().AcceptState(downloadState))
+		backend.NewFileOp().AcceptState(downloadState),
+		cachedInAgentPolicy)
 	cleanup.addJob(
 		"cache",
 		config.CacheCleanup,
-		backend.NewFileOp().AcceptState(cacheState))
+		backend.NewFileOp().AcceptState(cacheState),
+		lruPolicy)
 
 	return &CADownloadStore{
 		backend:       backend,

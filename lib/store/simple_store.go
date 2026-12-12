@@ -50,8 +50,8 @@ func NewSimpleStore(config SimpleStoreConfig, stats tally.Scope) (*SimpleStore, 
 	}
 
 	cleanup := newCleanupManager(clock.New(), stats)
-	cleanup.addJob("upload", config.UploadCleanup, uploadStore.newFileOp())
-	cleanup.addJob("cache", config.CacheCleanup, cacheStore.newFileOp())
+	cleanup.addJob("upload", config.UploadCleanup, uploadStore.newFileOp(), cachedInAgentPolicy)
+	cleanup.addJob("cache", config.CacheCleanup, cacheStore.newFileOp(), cachedInAgentPolicy)
 
 	return &SimpleStore{uploadStore, cacheStore, cleanup}, nil
 }
