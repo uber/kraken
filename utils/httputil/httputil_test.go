@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -318,4 +319,132 @@ func TestParseDigestInvalid(t *testing.T) {
 
 	_, err := ParseDigest(r, "digest")
 	require.Error(err)
+}
+
+func TestSendRetryHonorsBuiltBackoffIntervals(t *testing.T) {
+	require := require.New(t)
+
+	// A backoff built the way production builds it starts at InitialInterval, so
+	// one Send covers two ~50ms retries.
+	b := ExponentialBackOffConfig{
+		Enabled:             true,
+		InitialInterval:     50 * time.Millisecond,
+		Multiplier:          1,
+		MaxInterval:         50 * time.Millisecond,
+		RandomizationFactor: 0.05,
+		MaxRetries:          2,
+	}.Build()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	start := time.Now()
+	_, err := Get(srv.URL, SendRetry(RetryBackoff(b)))
+	require.Error(err)
+	require.GreaterOrEqual(time.Since(start), 80*time.Millisecond)
+}
+
+func TestExponentialBackOffConfigBuildStartsAtInitialInterval(t *testing.T) {
+	require := require.New(t)
+
+	// Constructing ExponentialBackOff directly leaves currentInterval at zero, so
+	// the first NextBackOff would return ~0. Build must hand back a backoff whose
+	// first delay is already InitialInterval.
+	b := ExponentialBackOffConfig{
+		Enabled:             true,
+		InitialInterval:     50 * time.Millisecond,
+		Multiplier:          2,
+		MaxInterval:         time.Second,
+		RandomizationFactor: 0.05,
+		MaxRetries:          3,
+	}.Build()
+
+	first := b.NextBackOff()
+	require.InDelta(50*time.Millisecond, first, float64(5*time.Millisecond))
+}
+
+func TestSendDoesNotResetCallerBackoff(t *testing.T) {
+	require := require.New(t)
+
+	// An exhausted backoff stops the retry loop instead of being revived.
+	b := ExponentialBackOffConfig{
+		Enabled:             true,
+		InitialInterval:     50 * time.Millisecond,
+		Multiplier:          1,
+		MaxInterval:         50 * time.Millisecond,
+		RandomizationFactor: 0.05,
+		MaxRetries:          2,
+	}.Build()
+	for i := 0; i < 3; i++ {
+		b.NextBackOff() // spend the two retries and hit backoff.Stop
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	start := time.Now()
+	_, err := Get(srv.URL, SendRetry(RetryBackoff(b)))
+	require.Error(err)
+	require.Less(time.Since(start), 80*time.Millisecond)
+}
+
+func TestIsNetworkError(t *testing.T) {
+	tests := []struct {
+		name           string
+		giveErr        error
+		wantNetworkErr bool
+	}{
+		{"nil", nil, false},
+		{"bare network error", NetworkError{errors.New("boom")}, true},
+		// Errors are wrapped on their way up from the origin cluster, so the
+		// wrapped form has to be recognized too.
+		{"wrapped network error", fmt.Errorf("origin %s: %w", "addr", NetworkError{errors.New("boom")}), true},
+		{"wrapped status error", fmt.Errorf("origin %s: %w", "addr", StatusError{Status: 500}), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.wantNetworkErr, IsNetworkError(tt.giveErr))
+		})
+	}
+}
+
+type closeRecorder struct {
+	io.Reader
+	closed bool
+}
+
+func (c *closeRecorder) Close() error {
+	c.closed = true
+	return nil
+}
+
+func TestSendRetryClosesDiscardedResponseBodies(t *testing.T) {
+	require := require.New(t)
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	transport := mockhttputil.NewMockRoundTripper(ctrl)
+
+	var bodies []*closeRecorder
+	for _, status := range []int{503, 503, 200} {
+		resp := newResponse(status)
+		body := &closeRecorder{Reader: resp.Body}
+		resp.Body = body
+		bodies = append(bodies, body)
+		transport.EXPECT().RoundTrip(gomock.Any()).Return(resp, nil)
+	}
+
+	_, err := Get(
+		_testURL,
+		SendRetry(RetryBackoff(backoff.WithMaxRetries(backoff.NewConstantBackOff(0), 2))),
+		SendTransport(transport))
+	require.NoError(err)
+	require.True(bodies[0].closed)
+	require.True(bodies[1].closed)
+	require.False(bodies[2].closed)
 }

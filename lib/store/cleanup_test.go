@@ -16,6 +16,8 @@ package store
 import (
 	"errors"
 	"os"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -267,6 +269,153 @@ func TestCleanupManagerAggressive(t *testing.T) {
 	require.Equal(false, m.shouldAggro(op, config, func() (diskspaceutil.UsageInfo, error) {
 		return diskspaceutil.UsageInfo{}, errors.New("fake error")
 	}))
+}
+
+func TestCustomPolicyBasedCleanup(t *testing.T) {
+	const (
+		numFiles  = 20
+		fileSize  = 10
+		diskTotal = 1000
+	)
+	config := CleanupConfig{AggressiveLowerThreshold: 40}
+	byName := func(a, b fInfo) int { return strings.Compare(a.name, b.name) }
+
+	for name, tt := range map[string]struct {
+		giveUsedBytes     uint64
+		giveReservedBytes uint64
+		wantDeleted       int
+	}{
+		"deletes the excess over the lower threshold": {
+			giveUsedBytes: 500, // 50%
+			wantDeleted:   10,
+		},
+		"deletes nothing when used bytes are below the lower threshold": {
+			giveUsedBytes: 300, // 30%
+			wantDeleted:   0,
+		},
+		"excludes reserved bytes from the lower threshold": {
+			giveUsedBytes:     500,
+			giveReservedBytes: 100, // usable is 900, so the 40% target is 360.
+			wantDeleted:       14,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			require := require.New(t)
+
+			clk := clock.NewMock()
+			m := newCleanupManager(clk, tally.NoopScope)
+			defer m.stop()
+
+			state, op, cleanup := fileOpFixture(clk)
+			defer cleanup()
+
+			var names []string
+			for range numFiles {
+				name := core.DigestFixture().Hex()
+				require.NoError(op.CreateFile(name, state, fileSize))
+				names = append(names, name)
+			}
+			slices.Sort(names)
+
+			usage, err := m.customPolicyBasedCleanup(
+				op, config, byName, func() (diskspaceutil.UsageInfo, error) {
+					return diskspaceutil.UsageInfo{
+						TotalBytes: diskTotal,
+						UsedBytes:  tt.giveUsedBytes,
+						FreeBytes:  diskTotal - tt.giveUsedBytes - tt.giveReservedBytes,
+					}, nil
+				})
+			require.NoError(err)
+			require.Equal(int64(numFiles*fileSize), usage)
+
+			for i, name := range names {
+				_, err := op.GetFileStat(name)
+				if i < tt.wantDeleted {
+					require.True(os.IsNotExist(err))
+				} else {
+					require.NoError(err)
+				}
+			}
+		})
+	}
+}
+
+func TestTTLBasedCleanupLowerThreshold(t *testing.T) {
+	const (
+		numFiles       = 20
+		fileSize       = 10
+		diskTotalBytes = 1000
+		ttl            = time.Hour
+	)
+
+	for name, tt := range map[string]struct {
+		giveLowerThreshold int
+		giveDiskUsedBytes  uint64
+		giveReservedBytes  uint64
+		giveDiskUsageErr   error
+		wantDeleted        int
+	}{
+		"no lower threshold deletes all expired files": {
+			giveLowerThreshold: 0,
+			giveDiskUsedBytes:  500, // 50%
+			wantDeleted:        20,
+		},
+		"stops deleting at the lower threshold": {
+			giveLowerThreshold: 40,
+			giveDiskUsedBytes:  500, // 50%
+			wantDeleted:        10,
+		},
+		"deletes nothing when disk usage is below the lower threshold": {
+			giveLowerThreshold: 40,
+			giveDiskUsedBytes:  300, // 30%
+			wantDeleted:        0,
+		},
+		"excludes reserved bytes from the lower threshold": {
+			giveLowerThreshold: 40,
+			giveDiskUsedBytes:  500,
+			giveReservedBytes:  100, // usable is 900, so the 40% target is 360.
+			wantDeleted:        14,
+		},
+		"ignores the lower threshold when disk usage is unavailable": {
+			giveLowerThreshold: 40,
+			giveDiskUsageErr:   errors.New("fake error"),
+			wantDeleted:        20,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			require := require.New(t)
+
+			clk := clock.NewMock()
+			clk.Set(time.Now())
+			m := newCleanupManager(clk, tally.NoopScope)
+			defer m.stop()
+
+			state, op, cleanup := fileOpFixture(clk)
+			defer cleanup()
+
+			for range numFiles {
+				name := core.DigestFixture().Hex()
+				require.NoError(op.CreateFile(name, state, fileSize))
+			}
+			clk.Add(ttl + 1)
+
+			scanned, err := m.ttlBasedCleanup(
+				op, ttl, ttl, tt.giveLowerThreshold,
+				func() (diskspaceutil.UsageInfo, error) {
+					return diskspaceutil.UsageInfo{
+						TotalBytes: diskTotalBytes,
+						UsedBytes:  tt.giveDiskUsedBytes,
+						FreeBytes:  diskTotalBytes - tt.giveDiskUsedBytes - tt.giveReservedBytes,
+					}, tt.giveDiskUsageErr
+				})
+			require.NoError(err)
+			require.Equal(int64(numFiles*fileSize), scanned)
+
+			names, err := op.ListNames()
+			require.NoError(err)
+			require.Len(names, numFiles-tt.wantDeleted)
+		})
+	}
 }
 
 func TestCachedInAgentPolicy(t *testing.T) {

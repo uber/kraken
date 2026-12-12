@@ -26,6 +26,7 @@ import (
 	"github.com/cenkalti/backoff"
 	"github.com/go-chi/chi"
 	"github.com/uber/kraken/core"
+	"github.com/uber/kraken/utils/closers"
 	"github.com/uber/kraken/utils/handler"
 	"github.com/uber/kraken/utils/log"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
@@ -137,10 +138,10 @@ func (e NetworkError) Error() string {
 	return fmt.Sprintf("network error: %s", e.err)
 }
 
-// IsNetworkError returns true if err is a NetworkError.
+// IsNetworkError returns true if err is or wraps a NetworkError.
 func IsNetworkError(err error) bool {
-	_, ok := err.(NetworkError)
-	return ok
+	var networkErr NetworkError
+	return errors.As(err, &networkErr)
 }
 
 type sendOptions struct {
@@ -358,6 +359,11 @@ func Send(method, rawurl string, options ...SendOption) (*http.Response, error) 
 			d := opts.retry.backoff.NextBackOff()
 			if d == backoff.Stop {
 				break // Backoff timed out.
+			}
+			if err == nil {
+				// Discarded responses must be closed, or their connections
+				// and read goroutines leak.
+				closers.Close(resp.Body)
 			}
 			time.Sleep(d)
 			continue

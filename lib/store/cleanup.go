@@ -242,9 +242,10 @@ func (m *cleanupManager) customPolicyBasedCleanup(op base.FileOp, config Cleanup
 		return 0, fmt.Errorf("get disk usage info %s: %s", op, err)
 	}
 
-	minBytes := dInfo.TotalBytes * uint64(config.AggressiveLowerThreshold) / 100
+	usableBytes := dInfo.UsedBytes + dInfo.FreeBytes
+	minBytes := usableBytes * uint64(config.AggressiveLowerThreshold) / 100
 
-	remainDeleteBytes := int64(dInfo.TotalBytes) - int64(minBytes)
+	remainDeleteBytes := int64(dInfo.UsedBytes) - int64(minBytes)
 	for _, file := range fInfos {
 		if remainDeleteBytes <= 0 {
 			break
@@ -272,7 +273,8 @@ func (m *cleanupManager) ttlBasedCleanup(
 			log.Errorf("Error getting disk usage info %s: %s", op, err)
 		} else {
 			respectLowThreshold = true
-			lowThresholdBytes = (dInfo.TotalBytes * uint64(aggroUtilLowerThreshold)) / 100
+			usableBytes := dInfo.UsedBytes + dInfo.FreeBytes
+			lowThresholdBytes = (usableBytes * uint64(aggroUtilLowerThreshold)) / 100
 		}
 	}
 

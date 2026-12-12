@@ -17,6 +17,7 @@ import (
 	"syscall"
 )
 
+// Assumes the cache directories are on the same partition as "/".
 const path = "/"
 
 // Disk size and usage info
@@ -35,14 +36,22 @@ func Usage() (UsageInfo, error) {
 		return UsageInfo{}, err
 	}
 
-	diskAll := fs.Blocks * uint64(fs.Bsize)
-	diskFree := fs.Bfree * uint64(fs.Bsize)
-	diskUsed := diskAll - diskFree
-	util := int(diskUsed * 100 / diskAll)
+	return newUsageInfo(uint64(fs.Bsize), fs.Blocks, fs.Bfree, fs.Bavail), nil
+}
+
+func newUsageInfo(blockSize, blocks, freeBlocks, availBlocks uint64) UsageInfo {
+	used := (blocks - freeBlocks) * blockSize
+	avail := availBlocks * blockSize
+	usable := used + avail
+
+	var util int
+	if usable > 0 {
+		util = int((used*100 + usable - 1) / usable)
+	}
 	return UsageInfo{
 		Util:       util,
-		TotalBytes: diskAll,
-		FreeBytes:  diskFree,
-		UsedBytes:  diskUsed,
-	}, nil
+		TotalBytes: blocks * blockSize,
+		FreeBytes:  avail,
+		UsedBytes:  used,
+	}
 }

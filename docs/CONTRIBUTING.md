@@ -18,6 +18,12 @@ Please follow standard fork-and-pull workflow.
 
 If you are new to Kraken, have a look at our [good first issues](https://github.com/uber/kraken/issues?q=is%3Aissue+state%3Aopen+label%3A%22good+first+issue%22) to get started.
 
+## AI policy
+
+You may use AI to help create your PR. However, please make sure you review and
+understand every change in the PR. As the author, you are responsible for the
+final PR. PRs that appear fully automated may be closed automatically.
+
 ## Setup
 
 Most tests and scripts assumes the developer to have Docker installed locally.
@@ -61,15 +67,15 @@ The website uses MkDocs and GitHub Pages at
 To preview the site from the repository root:
 
 ```sh
-python3 -m venv venv
-. venv/bin/activate
-python -m pip install -r requirements-docs.txt
-mkdocs serve
+make docs
 ```
 
-Run `mkdocs build --strict` before you submit documentation changes.
+Run `make docs-build` before you submit documentation changes.
 The build checks links between documentation pages and local files.
 It writes the website to `site/`.
+
+Both commands run in venv. To run MkDocs without venv, use `mkdocs serve` or
+`mkdocs build --strict`.
 
 The `Documentation website` workflow builds documentation changes in PRs.
 It deploys changes from `master` only. PRs and forks cannot deploy this site.
