@@ -19,8 +19,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/docker/distribution/registry/client/auth/challenge"
 	"github.com/stretchr/testify/require"
+	"github.com/uber/kraken/internal/registryclient/auth/challenge"
 )
 
 type closeTrackingBody struct {
