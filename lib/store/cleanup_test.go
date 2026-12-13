@@ -30,6 +30,7 @@ import (
 	"github.com/andres-erbsen/clock"
 	"github.com/stretchr/testify/require"
 	"github.com/uber-go/tally"
+	"gopkg.in/yaml.v2"
 )
 
 func fileOpFixture(clk clock.Clock) (base.FileState, base.FileOp, func()) {
@@ -465,4 +466,67 @@ func TestCachedInAgentPolicy(t *testing.T) {
 			require.Equal(-tt.wantRes, cachedInAgentPolicy(tt.right, tt.left))
 		})
 	}
+}
+
+func TestCleanupConfigUnmarshalYAML(t *testing.T) {
+	for name, tt := range map[string]struct {
+		giveYAML string
+		want     CleanupConfig
+	}{
+		"reads aggressive_ttl": {
+			giveYAML: "aggressive_ttl: 5m",
+			want:     CleanupConfig{AggressiveTTL: 5 * time.Minute},
+		},
+		"reads the deprecated misspelled aggressive_ttL": {
+			giveYAML: "aggressive_ttL: 5m",
+			want:     CleanupConfig{AggressiveTTL: 5 * time.Minute},
+		},
+		"prefers aggressive_ttl over the deprecated key": {
+			giveYAML: "aggressive_ttl: 5m\naggressive_ttL: 1h",
+			want:     CleanupConfig{AggressiveTTL: 5 * time.Minute},
+		},
+		"leaves the other cleanup settings alone": {
+			giveYAML: "interval: 1m\ntti: 1h\nttl: 2h\naggressive_threshold: 80\n" +
+				"aggressive_ttl: 5m\naggressive_lower_threshold: 60",
+			want: CleanupConfig{
+				Interval:                 time.Minute,
+				TTI:                      time.Hour,
+				TTL:                      2 * time.Hour,
+				AggressiveThreshold:      80,
+				AggressiveTTL:            5 * time.Minute,
+				AggressiveLowerThreshold: 60,
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var got CleanupConfig
+			require.NoError(t, yaml.Unmarshal([]byte(tt.giveYAML), &got))
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestCleanupConfigUnmarshalYAMLKeepsExistingValues(t *testing.T) {
+	// configutil.Load unmarshals each extended config into the same value, so
+	// keys absent from a cleanup block must not reset inherited settings.
+	got := CleanupConfig{TTI: time.Hour, AggressiveThreshold: 80}
+
+	require.NoError(t, yaml.Unmarshal([]byte("aggressive_ttl: 5m"), &got))
+	require.Equal(t, 5*time.Minute, got.AggressiveTTL)
+	require.Equal(t, time.Hour, got.TTI)
+	require.Equal(t, 80, got.AggressiveThreshold)
+}
+
+func TestCAStoreConfigUnmarshalCacheCleanup(t *testing.T) {
+	const config = `
+upload_dir: /tmp/upload
+cache_dir: /tmp/cache
+cache_cleanup:
+  aggressive_threshold: 80
+  aggressive_ttl: 10m
+`
+	var got CAStoreConfig
+	require.NoError(t, yaml.Unmarshal([]byte(config), &got))
+	require.Equal(t, 80, got.CacheCleanup.AggressiveThreshold)
+	require.Equal(t, 10*time.Minute, got.CacheCleanup.AggressiveTTL)
 }

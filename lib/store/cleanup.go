@@ -36,8 +36,38 @@ type CleanupConfig struct {
 	TTI                      time.Duration `yaml:"tti"`                        // Time to idle based on last access time.
 	TTL                      time.Duration `yaml:"ttl"`                        // Time to live regardless of access. If 0, disables TTL.
 	AggressiveThreshold      int           `yaml:"aggressive_threshold"`       // The disk util threshold to trigger aggressive cleanup. If 0, disables aggressive cleanup.
-	AggressiveTTL            time.Duration `yaml:"aggressive_ttL"`             // Time to live regardless of access if aggressive cleanup is triggered.
+	AggressiveTTL            time.Duration `yaml:"aggressive_ttl"`             // Time to live regardless of access if aggressive cleanup is triggered.
 	AggressiveLowerThreshold int           `yaml:"aggressive_lower_threshold"` // The lower disk util threshold in percent, below which aggressive cleanup will stop. If 0, no lower threshold.
+}
+
+// rawCleanupConfig avoids recursing back into CleanupConfig.UnmarshalYAML.
+type rawCleanupConfig CleanupConfig
+
+// UnmarshalYAML implements yaml.Unmarshaler.
+//
+// The aggressive TTL key used to be misspelled "aggressive_ttL". yaml matches
+// keys exactly, so "aggressive_ttl" was silently ignored. Keep accepting the
+// misspelled key so existing configs do not break.
+func (c *CleanupConfig) UnmarshalYAML(unmarshal func(interface{}) error) error {
+	// Start from the current value because configutil.Load unmarshals every
+	// extended config into the same value, so keys absent here must not reset
+	// the settings inherited from the extended config.
+	raw := rawCleanupConfig(*c)
+	if err := unmarshal(&raw); err != nil {
+		return err
+	}
+	*c = CleanupConfig(raw)
+
+	var deprecated struct {
+		AggressiveTTL time.Duration `yaml:"aggressive_ttL"`
+	}
+	if err := unmarshal(&deprecated); err != nil {
+		return err
+	}
+	if c.AggressiveTTL == 0 {
+		c.AggressiveTTL = deprecated.AggressiveTTL
+	}
+	return nil
 }
 
 type (
