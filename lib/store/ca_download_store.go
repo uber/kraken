@@ -21,6 +21,7 @@ import (
 	"github.com/uber-go/tally"
 	"github.com/uber/kraken/lib/store/base"
 	"github.com/uber/kraken/lib/store/metadata"
+	"github.com/uber/kraken/utils/diskspaceutil"
 )
 
 // CADownloadStore allows simultaneously downloading and uploading
@@ -36,6 +37,15 @@ type CADownloadStore struct {
 
 // NewCADownloadStore creates a new CADownloadStore.
 func NewCADownloadStore(config CADownloadStoreConfig, stats tally.Scope) (*CADownloadStore, error) {
+	return newCADownloadStore(config, stats, clock.New(), diskspaceutil.Usage)
+}
+
+func newCADownloadStore(
+	config CADownloadStoreConfig,
+	stats tally.Scope,
+	clk clock.Clock,
+	diskUsage diskUsageFn) (*CADownloadStore, error) {
+
 	stats = stats.Tagged(map[string]string{
 		"module": "cadownloadstore",
 	})
@@ -46,19 +56,22 @@ func NewCADownloadStore(config CADownloadStoreConfig, stats tally.Scope) (*CADow
 		}
 	}
 
-	backend := base.NewCASFileStore(clock.New())
+	backend := base.NewCASFileStore(clk)
 	downloadState := base.NewFileState(config.DownloadDir)
 	cacheState := base.NewFileState(config.CacheDir)
 
-	cleanup := newCleanupManager(clock.New(), stats)
+	cleanup := newCleanupManager(clk, stats)
+	cleanup.diskUsage = diskUsage
 	cleanup.addJob(
 		"download",
 		config.DownloadCleanup,
-		backend.NewFileOp().AcceptState(downloadState))
+		backend.NewFileOp().AcceptState(downloadState),
+		cachedInAgentPolicy)
 	cleanup.addJob(
 		"cache",
 		config.CacheCleanup,
-		backend.NewFileOp().AcceptState(cacheState))
+		backend.NewFileOp().AcceptState(cacheState),
+		lruPolicy)
 
 	return &CADownloadStore{
 		backend:       backend,

@@ -34,6 +34,13 @@ type SimpleStore struct {
 
 // NewSimpleStore creates a new SimpleStore.
 func NewSimpleStore(config SimpleStoreConfig, stats tally.Scope) (*SimpleStore, error) {
+	return newSimpleStore(config, stats, clock.New())
+}
+
+// newSimpleStore creates a new SimpleStore with clock injected.
+func newSimpleStore(
+	config SimpleStoreConfig, stats tally.Scope, clk clock.Clock) (*SimpleStore, error) {
+
 	stats = stats.Tagged(map[string]string{
 		"module": "simplestore",
 	})
@@ -43,15 +50,15 @@ func NewSimpleStore(config SimpleStoreConfig, stats tally.Scope) (*SimpleStore, 
 		return nil, fmt.Errorf("new upload store: %s", err)
 	}
 
-	cacheBackend := base.NewLocalFileStore(clock.New())
+	cacheBackend := base.NewLocalFileStore(clk)
 	cacheStore, err := newCacheStore(config.CacheDir, cacheBackend, config.ReadPartSize)
 	if err != nil {
 		return nil, fmt.Errorf("new cache store: %s", err)
 	}
 
-	cleanup := newCleanupManager(clock.New(), stats)
-	cleanup.addJob("upload", config.UploadCleanup, uploadStore.newFileOp())
-	cleanup.addJob("cache", config.CacheCleanup, cacheStore.newFileOp())
+	cleanup := newCleanupManager(clk, stats)
+	cleanup.addJob("upload", config.UploadCleanup, uploadStore.newFileOp(), cachedInAgentPolicy)
+	cleanup.addJob("cache", config.CacheCleanup, cacheStore.newFileOp(), cachedInAgentPolicy)
 
 	return &SimpleStore{uploadStore, cacheStore, cleanup}, nil
 }
