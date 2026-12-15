@@ -23,7 +23,6 @@ import (
 	"github.com/uber/kraken/core"
 	"github.com/uber/kraken/utils/diskspaceutil"
 
-	"github.com/andres-erbsen/clock"
 	"github.com/stretchr/testify/require"
 	"github.com/uber-go/tally"
 )
@@ -64,8 +63,7 @@ func TestSimpleStoreCacheCleanupUsesCachedInAgentPolicy(t *testing.T) {
 		},
 	}
 
-	clk := clock.NewMock()
-	clk.Set(time.Now())
+	clk := mockClockFixture()
 	s, err := newSimpleStore(config, tally.NoopScope, clk)
 	require.NoError(err)
 	defer s.Close()

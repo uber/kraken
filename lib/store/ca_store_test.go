@@ -280,8 +280,7 @@ func TestCAStoreCacheCleanupUsesCachedInAgentPolicy(t *testing.T) {
 		AggressiveLowerThreshold: 40,
 	}
 
-	clk := clock.NewMock()
-	clk.Set(time.Now())
+	clk := mockClockFixture()
 	s, err := newCAStore(config, tally.NoopScope, clk)
 	require.NoError(err)
 	defer s.Close()
