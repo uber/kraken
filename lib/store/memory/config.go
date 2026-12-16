@@ -4,6 +4,8 @@ import (
 	"errors"
 	"math"
 	"runtime/debug"
+
+	"github.com/uber/kraken/lib/store/internal/memcapacity"
 )
 
 // Config configures [Store].
@@ -20,11 +22,19 @@ type Config struct {
 	// CapacityBytes sets a *hard* limit on the memory [Store] can keep reachable (i.e. unreclaimable by the GC) to store blobs.
 	// Any other memory that [Store] uses (e.g. storing metadata) is NOT capped by CapacityBytes.
 	CapacityBytes uint64 `yaml:"capacity_bytes"`
+	// CapacityPercent uses the smaller of GOMEMLIMIT and the cgroup limit
+	// when CapacityBytes is unset.
+	CapacityPercent int `yaml:"capacity_percent"`
 }
 
 func (c *Config) applyDefaults() error {
-	if c.CapacityBytes <= 0 {
-		return errors.New("capacity_bytes must be explicitly set")
+	size, err := memcapacity.Resolve(c.CapacityBytes, c.CapacityPercent, c.GOMEMLIMITBytes)
+	if err != nil {
+		return err
+	}
+	c.CapacityBytes = size
+	if c.CapacityBytes == 0 {
+		return errors.New("capacity_bytes or capacity_percent must be explicitly set")
 	}
 	return nil
 }

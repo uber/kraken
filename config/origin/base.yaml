@@ -41,7 +41,10 @@ castore:
   cache_dir:  /var/cache/kraken/kraken-origin/cache/
   memory_cache:
     enabled: true
-    max_size: 1048576
+    # Percentage of the lower of the cgroup limit and GOMEMLIMIT at startup.
+    # Without a finite limit, keep the 1 MiB fallback. A nonzero max_size
+    # (bytes) overrides this setting in configs extending base.yaml.
+    capacity_percent: 80
     ttl: 2s
     drain_workers: 2
     drain_max_retries: 3
