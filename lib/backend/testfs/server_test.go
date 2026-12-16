@@ -19,7 +19,7 @@ import (
 
 	"github.com/uber-go/tally"
 	"github.com/uber/kraken/core"
-	"github.com/uber/kraken/lib/backend/backenderrors"
+	"github.com/uber/kraken/lib/backend/backendtest"
 	"github.com/uber/kraken/lib/backend/namepath"
 	"github.com/uber/kraken/utils/closers"
 	"github.com/uber/kraken/utils/testutil"
@@ -27,48 +27,29 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestServerBlob(t *testing.T) {
-	require := require.New(t)
-
+func newServerClient(t *testing.T, config Config) *Client {
+	t.Helper()
 	s := NewServer()
-	defer s.Cleanup()
+	t.Cleanup(s.Cleanup)
 
 	addr, stop := testutil.StartServer(s.Handler())
-	defer stop()
+	t.Cleanup(stop)
+	config.Addr = addr
+	c, err := NewClient(config, tally.NoopScope)
+	require.NoError(t, err)
+	t.Cleanup(func() { closers.Close(c) })
+	return c
+}
 
-	c, err := NewClient(Config{Addr: addr, NamePath: namepath.Identity}, tally.NoopScope)
-	require.NoError(err)
-	defer closers.Close(c)
-
-	blob := core.NewBlobFixture()
-	ns := core.NamespaceFixture()
-
-	_, err = c.Stat(ns, blob.Digest.Hex())
-	require.Equal(backenderrors.ErrBlobNotFound, err)
-
-	require.NoError(c.Upload(ns, blob.Digest.Hex(), bytes.NewReader(blob.Content)))
-
-	var b bytes.Buffer
-	require.NoError(c.Download(ns, blob.Digest.Hex(), &b))
-	require.Equal(blob.Content, b.Bytes())
-
-	info, err := c.Stat(ns, blob.Digest.Hex())
-	require.NoError(err)
-	require.Equal(int64(len(blob.Content)), info.Size)
+func TestServerBlob(t *testing.T) {
+	c := newServerClient(t, Config{NamePath: namepath.Identity})
+	backendtest.RunBlobTests(t, c, c.Upload)
 }
 
 func TestServerTag(t *testing.T) {
 	require := require.New(t)
 
-	s := NewServer()
-	defer s.Cleanup()
-
-	addr, stop := testutil.StartServer(s.Handler())
-	defer stop()
-
-	c, err := NewClient(Config{Addr: addr, NamePath: namepath.Identity}, tally.NoopScope)
-	require.NoError(err)
-	defer closers.Close(c)
+	c := newServerClient(t, Config{NamePath: namepath.Identity})
 
 	ns := core.NamespaceFixture()
 	tag := "repo-bar:latest"
@@ -95,16 +76,8 @@ func TestServerList(t *testing.T) {
 		t.Run(test.desc, func(t *testing.T) {
 			require := require.New(t)
 
-			s := NewServer()
-			defer s.Cleanup()
-
-			addr, stop := testutil.StartServer(s.Handler())
-			defer stop()
-
 			ns := core.NamespaceFixture()
-			c, err := NewClient(Config{Addr: addr, Root: "root", NamePath: namepath.Identity}, tally.NoopScope)
-			require.NoError(err)
-			defer closers.Close(c)
+			c := newServerClient(t, Config{Root: "root", NamePath: namepath.Identity})
 
 			require.NoError(c.Upload(ns, "a/b/c.txt", bytes.NewBufferString("foo")))
 			require.NoError(c.Upload(ns, "a/b/d.txt", bytes.NewBufferString("bar")))
@@ -118,25 +91,6 @@ func TestServerList(t *testing.T) {
 }
 
 func TestDockerTagList(t *testing.T) {
-	require := require.New(t)
-
-	s := NewServer()
-	defer s.Cleanup()
-
-	addr, stop := testutil.StartServer(s.Handler())
-	defer stop()
-
-	c, err := NewClient(Config{Addr: addr, Root: "tags", NamePath: namepath.DockerTag}, tally.NoopScope)
-	require.NoError(err)
-	defer closers.Close(c)
-
-	ns := core.NamespaceFixture()
-	tags := []string{"foo:v0", "foo:latest", "bar:v0", "bar/baz:v0"}
-	for _, tag := range tags {
-		require.NoError(c.Upload(ns, tag, bytes.NewBufferString(core.DigestFixture().String())))
-	}
-
-	result, err := c.List("")
-	require.NoError(err)
-	require.ElementsMatch(tags, result.Names)
+	c := newServerClient(t, Config{Root: "tags", NamePath: namepath.DockerTag})
+	backendtest.RunTagTests(t, c, c.Upload)
 }
