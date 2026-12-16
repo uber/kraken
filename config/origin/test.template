@@ -1,5 +1,10 @@
 extends: base.yaml
 
+# Keep the 2 MiB oversized-blob test independent of the container limit.
+castore:
+  memory_cache:
+    max_size: 1048576
+
 hashring:
   max_replica: 2
 

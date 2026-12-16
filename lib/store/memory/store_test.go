@@ -1026,7 +1026,7 @@ func TestConfig__applyDefaults(t *testing.T) {
 				GOMEMLIMITBytes: math.MaxInt64,
 				GOGC:            100,
 			},
-			wantErr: "capacity_bytes must be explicitly set",
+			wantErr: "capacity_bytes or capacity_percent must be explicitly set",
 		},
 		"minimal config": {
 			config: &Config{
@@ -1094,4 +1094,20 @@ func tempChangeGCParams(t *testing.T, goGC int, goMemLimit int64) (goGCBeforeTes
 		debug.SetGCPercent(goGCBeforeTest)
 	})
 	return goGCBeforeTest, memLimitBeforeTest
+}
+
+func TestCapacityPercent(t *testing.T) {
+	const budget = 64 << 20
+	tempChangeGCParams(t, 100, 2*budget)
+	config := &Config{CapacityPercent: 25, GOMEMLIMITBytes: budget}
+	stats := tally.NewTestScope("", nil)
+	s, err := NewStore(config, stats)
+	require.NoError(t, err)
+	require.Zero(t, config.CapacityBytes)
+	require.Equal(t, uint64(budget/4), s.impl.capacity)
+	gauge := stats.Snapshot().Gauges()["capacity_bytes+"]
+	require.NotNil(t, gauge)
+	require.Equal(t, float64(budget/4), gauge.Value())
+	_, err = s.Create("oversized", budget/4+1)
+	require.ErrorIs(t, err, ErrNoSpace)
 }

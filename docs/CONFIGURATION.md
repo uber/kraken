@@ -311,6 +311,29 @@ For simple local testing with an insecure registry (assuming it listens on `host
 >              disabled: true
 >```
 
+## Origin memory cache capacity
+
+The origin sizes its blob cache once at startup. The default configuration uses
+80% of the smaller of the Linux cgroup memory limit and Go's `GOMEMLIMIT`.
+If only one limit is set, the origin uses that limit. If neither is available,
+it logs a warning and keeps the previous 1 MiB cache size.
+
+```yaml
+castore:
+  memory_cache:
+    enabled: true
+    capacity_percent: 75
+```
+
+With a 4 GiB container limit and no `GOMEMLIMIT`, this example allows 3 GiB
+of blob data. Leave room for metadata, in-flight requests and other processes
+sharing the container. The cache capacity is not a limit on process memory.
+
+Use a whole percentage from 1 to 100. A nonzero `max_size` in bytes overrides
+the percentage, including one inherited from `base.yaml`. Set `capacity_percent`
+to 0 to use only `max_size`. The `blob_memory_cache.capacity_bytes` gauge
+reports the resolved capacity in bytes.
+
 ## Bandwidth on Origin
 
 When transferring data from and to its storage backend, origins can be configured with download and upload bandwidths. This is useful when using cloud storage providers to prevent origins from saturating the network link.
