@@ -53,6 +53,22 @@ func fileOpFixture(clk clock.Clock) (base.FileState, base.FileOp, func()) {
 	return state, store.NewFileOp().AcceptState(state), cleanup.Run
 }
 
+// mockClockFixture returns a mock clock set to the whole second nearest to
+// the wall clock.
+//
+// Use it in tests that create files and depend on cachedInAgentPolicy. The
+// policy compares the last access time of a file with its mtime. The access
+// time comes from the store clock and is stored in whole seconds. The mtime
+// comes from the wall clock. A mock clock set to time.Now() can put the two
+// more than 1s apart for a file that was never read, and the policy then
+// sees that file as downloaded by a consumer. The nearest whole second keeps
+// the two approximately 0.5s apart at most.
+func mockClockFixture() *clock.Mock {
+	clk := clock.NewMock()
+	clk.Set(time.Now().Round(time.Second))
+	return clk
+}
+
 func TestCleanupManagerAddJob(t *testing.T) {
 	require := require.New(t)
 

@@ -121,8 +121,7 @@ func TestCADownloadStoreDownloadCleanupUsesCachedInAgentPolicy(t *testing.T) {
 		interval = time.Hour
 	)
 
-	clk := clock.NewMock()
-	clk.Set(time.Now())
+	clk := mockClockFixture()
 	s, err := newCADownloadStore(
 		CADownloadStoreConfig{
 			DownloadDir: t.TempDir(),
