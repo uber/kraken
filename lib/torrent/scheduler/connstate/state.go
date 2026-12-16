@@ -90,6 +90,9 @@ type State struct {
 
 	// All blacklisted conns. These do not count towards conn capacity.
 	blacklist map[connKey]*blacklistEntry
+
+	// When the expired blacklist entries were last deleted.
+	lastBlacklistSweep time.Time
 }
 
 // New creates a new State.
@@ -152,6 +155,7 @@ func (s *State) Blacklist(peerID core.PeerID, h core.InfoHash) error {
 	if e, ok := s.blacklist[k]; ok && e.Blacklisted(s.clk.Now()) {
 		return errors.New("conn is already blacklisted")
 	}
+	s.deleteExpiredBlacklistEntries()
 	s.blacklist[k] = &blacklistEntry{s.clk.Now().Add(s.config.BlacklistDuration)}
 
 	s.log("peer", peerID, "hash", h).Warnf("Connection blacklisted for %s", s.config.BlacklistDuration)
@@ -171,6 +175,27 @@ func (s *State) Blacklisted(peerID core.PeerID, h core.InfoHash) bool {
 func (s *State) ClearBlacklist(h core.InfoHash) {
 	for k := range s.blacklist {
 		if k.hash == h {
+			delete(s.blacklist, k)
+		}
+	}
+}
+
+// deleteExpiredBlacklistEntries deletes the entries which are no longer
+// blacklisted. Otherwise only ClearBlacklist deletes entries, and the
+// scheduler calls it when a torrent completes, so the entries of conns which
+// close after that would stay until the torrent is added again.
+//
+// It scans the blacklist at most once per BlacklistDuration, so a burst of
+// blacklisted conns does not rescan every entry each time. The blacklist then
+// holds at most the entries of the last two BlacklistDurations.
+func (s *State) deleteExpiredBlacklistEntries() {
+	now := s.clk.Now()
+	if now.Sub(s.lastBlacklistSweep) < s.config.BlacklistDuration {
+		return
+	}
+	s.lastBlacklistSweep = now
+	for k, e := range s.blacklist {
+		if !e.Blacklisted(now) {
 			delete(s.blacklist, k)
 		}
 	}
@@ -263,12 +288,16 @@ type BlacklistedConn struct {
 
 // BlacklistSnapshot returns a snapshot of all valid blacklist entries.
 func (s *State) BlacklistSnapshot() []BlacklistedConn {
+	now := s.clk.Now()
 	var conns []BlacklistedConn
 	for k, e := range s.blacklist {
+		if !e.Blacklisted(now) {
+			continue
+		}
 		c := BlacklistedConn{
 			PeerID:    k.peerID,
 			InfoHash:  k.hash,
-			Remaining: e.Remaining(s.clk.Now()),
+			Remaining: e.Remaining(now),
 		}
 		conns = append(conns, c)
 	}
