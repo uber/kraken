@@ -14,10 +14,14 @@
 package testutil
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
+	"sync/atomic"
 	"time"
 )
 
@@ -90,6 +94,25 @@ func StartServer(h http.Handler) (addr string, stop func()) {
 			panic(err)
 		}
 	}
+}
+
+// StartTLSServer starts an HTTPS server with h. Returns address the server is
+// listening on, a client TLS config which trusts the server, a counter of the
+// connections the server accepted, and a closure for stopping the server.
+func StartTLSServer(h http.Handler) (
+	addr string, config *tls.Config, conns *atomic.Int32, stop func()) {
+
+	conns = new(atomic.Int32)
+	s := httptest.NewUnstartedServer(h)
+	s.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			conns.Add(1)
+		}
+	}
+	s.StartTLS()
+	pool := x509.NewCertPool()
+	pool.AddCert(s.Certificate())
+	return s.Listener.Addr().String(), &tls.Config{RootCAs: pool}, conns, s.Close
 }
 
 // TempFile creates a temporary file. Returns its name and cleanup function.
