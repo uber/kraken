@@ -31,6 +31,7 @@ import (
 
 	"github.com/uber/kraken/core"
 	"github.com/uber/kraken/utils/memsize"
+	"github.com/uber/kraken/utils/testutil"
 )
 
 // testServer creates a test HTTP server and returns a client configured to use it.
@@ -125,6 +126,20 @@ func TestNew(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestProviderClientsReuseTLSConnection(t *testing.T) {
+	require := require.New(t)
+
+	addr, config, conns, stop := testutil.StartTLSServer(
+		statusWithBodyHandler(t, http.StatusOK, []byte("OK")))
+	defer stop()
+
+	p := NewProvider(WithTLS(config))
+	for i := 0; i < 3; i++ {
+		require.NoError(p.Provide(addr).CheckReadiness())
+	}
+	require.Equal(int32(1), conns.Load())
 }
 
 func TestAddr(t *testing.T) {
