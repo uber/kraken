@@ -56,8 +56,8 @@ type Client interface {
 }
 
 type singleClient struct {
-	addr string
-	tls  *tls.Config
+	addr    string
+	sendTLS httputil.SendOption
 }
 
 // ListFilter contains filter request for list with pagination operations.
@@ -68,14 +68,18 @@ type ListFilter struct {
 
 // NewSingleClient returns a Client scoped to a single tagserver instance.
 func NewSingleClient(addr string, config *tls.Config) Client {
-	return &singleClient{addr, config}
+	return newSingleClient(addr, httputil.NewSendTLSTransport(config))
+}
+
+func newSingleClient(addr string, sendTLS httputil.SendOption) Client {
+	return &singleClient{addr, sendTLS}
 }
 
 func (c *singleClient) CheckReadiness() error {
 	err := httputil.DiscardBody(httputil.Get(
 		fmt.Sprintf("http://%s/readiness", c.addr),
 		httputil.SendTimeout(5*time.Second),
-		httputil.SendTLS(c.tls)))
+		c.sendTLS))
 	return err
 }
 
@@ -83,7 +87,7 @@ func (c *singleClient) Put(tag string, d core.Digest) error {
 	err := httputil.DiscardBody(httputil.Put(
 		fmt.Sprintf("http://%s/tags/%s/digest/%s", c.addr, url.PathEscape(tag), d.String()),
 		httputil.SendTimeout(30*time.Second),
-		httputil.SendTLS(c.tls)))
+		c.sendTLS))
 	return err
 }
 
@@ -91,7 +95,7 @@ func (c *singleClient) PutAndReplicate(tag string, d core.Digest) error {
 	err := httputil.DiscardBody(httputil.Put(
 		fmt.Sprintf("http://%s/tags/%s/digest/%s?replicate=true", c.addr, url.PathEscape(tag), d.String()),
 		httputil.SendTimeout(30*time.Second),
-		httputil.SendTLS(c.tls)))
+		c.sendTLS))
 	return err
 }
 
@@ -99,7 +103,7 @@ func (c *singleClient) Get(tag string) (core.Digest, error) {
 	resp, err := httputil.Get(
 		fmt.Sprintf("http://%s/tags/%s", c.addr, url.PathEscape(tag)),
 		httputil.SendTimeout(10*time.Second),
-		httputil.SendTLS(c.tls))
+		c.sendTLS)
 	if err != nil {
 		if httputil.IsNotFound(err) {
 			return core.Digest{}, ErrTagNotFound
@@ -122,7 +126,7 @@ func (c *singleClient) Has(tag string) (bool, error) {
 	err := httputil.DiscardBody(httputil.Head(
 		fmt.Sprintf("http://%s/tags/%s", c.addr, url.PathEscape(tag)),
 		httputil.SendTimeout(10*time.Second),
-		httputil.SendTLS(c.tls)))
+		c.sendTLS))
 	if err != nil {
 		if httputil.IsNotFound(err) {
 			return false, nil
@@ -155,7 +159,7 @@ func (c *singleClient) doListPaginated(urlFormat string, pathSub string,
 	httpResp, err := httputil.Get(
 		serverUrl.String(),
 		httputil.SendTimeout(60*time.Second),
-		httputil.SendTLS(c.tls))
+		c.sendTLS)
 	if err != nil {
 		return resp, err
 	}
@@ -227,7 +231,7 @@ func (c *singleClient) Replicate(tag string) error {
 	err := httputil.DiscardBody(httputil.Post(
 		fmt.Sprintf("http://%s/remotes/tags/%s", c.addr, url.PathEscape(tag)),
 		httputil.SendTimeout(15*time.Second),
-		httputil.SendTLS(c.tls)))
+		c.sendTLS))
 	return err
 }
 
@@ -251,7 +255,7 @@ func (c *singleClient) DuplicateReplicate(
 		httputil.SendBody(bytes.NewReader(b)),
 		httputil.SendTimeout(10*time.Second),
 		httputil.SendRetry(),
-		httputil.SendTLS(c.tls)))
+		c.sendTLS))
 	return err
 }
 
@@ -272,7 +276,7 @@ func (c *singleClient) DuplicatePut(tag string, d core.Digest, delay time.Durati
 		httputil.SendBody(bytes.NewReader(b)),
 		httputil.SendTimeout(10*time.Second),
 		httputil.SendRetry(),
-		httputil.SendTLS(c.tls)))
+		c.sendTLS))
 	return err
 }
 
@@ -280,7 +284,7 @@ func (c *singleClient) Origin() (string, error) {
 	resp, err := httputil.Get(
 		fmt.Sprintf("http://%s/origin", c.addr),
 		httputil.SendTimeout(5*time.Second),
-		httputil.SendTLS(c.tls))
+		c.sendTLS)
 	if err != nil {
 		return "", err
 	}
@@ -293,14 +297,14 @@ func (c *singleClient) Origin() (string, error) {
 }
 
 type clusterClient struct {
-	hosts healthcheck.List
-	tls   *tls.Config
+	hosts   healthcheck.List
+	sendTLS httputil.SendOption
 }
 
 // NewClusterClient creates a Client which operates on tagserver instances as
 // a cluster.
 func NewClusterClient(hosts healthcheck.List, config *tls.Config) Client {
-	return &clusterClient{hosts, config}
+	return &clusterClient{hosts, httputil.NewSendTLSTransport(config)}
 }
 
 func (cc *clusterClient) do(request func(c Client) error) error {
@@ -310,7 +314,7 @@ func (cc *clusterClient) do(request func(c Client) error) error {
 	}
 	var err error
 	for addr := range addrs {
-		err = request(NewSingleClient(addr, cc.tls))
+		err = request(newSingleClient(addr, cc.sendTLS))
 		if httputil.IsNetworkError(err) {
 			cc.hosts.Failed(addr)
 			continue
@@ -330,7 +334,7 @@ func (cc *clusterClient) doOnce(request func(c Client) error) error {
 	var addr string
 	for addr = range addrs {
 	}
-	err := request(NewSingleClient(addr, cc.tls))
+	err := request(newSingleClient(addr, cc.sendTLS))
 	if httputil.IsNetworkError(err) {
 		cc.hosts.Failed(addr)
 	}
