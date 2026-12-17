@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/uber/kraken/core"
+	"github.com/uber/kraken/utils/closers"
 	"github.com/uber/kraken/utils/httputil"
 )
 
@@ -84,6 +85,7 @@ func (c *transferClient) start(d core.Digest, size uint64) (uid string, err erro
 	if err != nil {
 		return "", err
 	}
+	defer closers.Close(r.Body)
 	uid = r.Header.Get("Location")
 	if uid == "" {
 		return "", errors.New("request succeeded, but Location header not set")
@@ -94,21 +96,21 @@ func (c *transferClient) start(d core.Digest, size uint64) (uid string, err erro
 func (c *transferClient) patch(
 	d core.Digest, uid string, start, stop int64, chunk io.Reader,
 ) error {
-	_, err := httputil.Patch(
+	err := httputil.DiscardBody(httputil.Patch(
 		fmt.Sprintf("http://%s/internal/blobs/%s/uploads/%s", c.addr, d, uid),
 		httputil.SendBody(chunk),
 		httputil.SendHeaders(map[string]string{
 			"Content-Range": fmt.Sprintf("%d-%d", start, stop),
 		}),
-		httputil.SendTLS(c.tls))
+		httputil.SendTLS(c.tls)))
 	return err
 }
 
 func (c *transferClient) commit(d core.Digest, uid string) error {
-	_, err := httputil.Put(
+	err := httputil.DiscardBody(httputil.Put(
 		fmt.Sprintf("http://%s/internal/blobs/%s/uploads/%s", c.addr, d, uid),
 		httputil.SendTimeout(15*time.Minute),
-		httputil.SendTLS(c.tls))
+		httputil.SendTLS(c.tls)))
 	return err
 }
 
@@ -157,6 +159,7 @@ func (c *uploadClient) start(d core.Digest, size uint64) (uid string, err error)
 	if err != nil {
 		return "", err
 	}
+	defer closers.Close(r.Body)
 	uid = r.Header.Get("Location")
 	if uid == "" {
 		return "", errors.New("request succeeded, but Location header not set")
@@ -167,7 +170,7 @@ func (c *uploadClient) start(d core.Digest, size uint64) (uid string, err error)
 func (c *uploadClient) patch(
 	d core.Digest, uid string, start, stop int64, chunk io.Reader,
 ) error {
-	_, err := httputil.Patch(
+	err := httputil.DiscardBody(httputil.Patch(
 		fmt.Sprintf("http://%s/namespace/%s/blobs/%s/uploads/%s",
 			c.addr, url.PathEscape(c.namespace), d, uid),
 		httputil.SendContext(c.ctx),
@@ -175,7 +178,7 @@ func (c *uploadClient) patch(
 		httputil.SendHeaders(map[string]string{
 			"Content-Range": fmt.Sprintf("%d-%d", start, stop),
 		}),
-		httputil.SendTLS(c.tls))
+		httputil.SendTLS(c.tls)))
 	return err
 }
 
@@ -201,11 +204,11 @@ func (c *uploadClient) commit(d core.Digest, uid string) error {
 		return fmt.Errorf("unknown upload type: %d", c.uploadType)
 	}
 
-	_, err := httputil.Put(
+	err := httputil.DiscardBody(httputil.Put(
 		fmt.Sprintf(template, c.addr, url.PathEscape(c.namespace), d, uid),
 		httputil.SendContext(c.ctx),
 		httputil.SendTimeout(15*time.Minute),
 		httputil.SendBody(body),
-		httputil.SendTLS(c.tls))
+		httputil.SendTLS(c.tls)))
 	return err
 }
