@@ -69,14 +69,14 @@ type Client interface {
 }
 
 type client struct {
-	pctx core.PeerContext
-	ring hashring.PassiveRing
-	tls  *tls.Config
+	pctx    core.PeerContext
+	ring    hashring.PassiveRing
+	sendTLS httputil.SendOption
 }
 
 // New creates a new client.
 func New(pctx core.PeerContext, ring hashring.PassiveRing, tls *tls.Config) Client {
-	return &client{pctx, ring, tls}
+	return &client{pctx, ring, httputil.NewSendTLSTransport(tls)}
 }
 
 // Announce versionss.
@@ -97,7 +97,7 @@ func (c *client) CheckReadiness() error {
 	err := httputil.DiscardBody(httputil.Get(
 		fmt.Sprintf("http://%s/readiness", addr),
 		httputil.SendTimeout(5*time.Second),
-		httputil.SendTLS(c.tls)))
+		c.sendTLS))
 	if err != nil {
 		return fmt.Errorf("tracker not ready: %v", err)
 	}
@@ -130,7 +130,7 @@ func (c *client) Announce(
 			url,
 			httputil.SendBody(bytes.NewReader(body)),
 			httputil.SendTimeout(10*time.Second),
-			httputil.SendTLS(c.tls))
+			c.sendTLS)
 		if err != nil {
 			if httputil.IsNetworkError(err) {
 				c.ring.Failed(addr)
