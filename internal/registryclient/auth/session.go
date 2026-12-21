@@ -1,3 +1,8 @@
+// Copied from github.com/distribution/distribution v3.1.4,
+// internal/client/auth/session.go. Licensed under the Apache License,
+// Version 2.0. Modified by Uber Technologies, Inc.; the changes are listed
+// in internal/registryclient/doc.go.
+
 package auth
 
 import (
@@ -7,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -121,9 +127,9 @@ type clock interface {
 }
 
 type tokenHandler struct {
-	creds     CredentialStore
-	transport http.RoundTripper
-	clock     clock
+	creds  CredentialStore
+	client *http.Client
+	clock  clock
 
 	offlineAccess bool
 	forceOAuth    bool
@@ -178,10 +184,10 @@ func (rs RegistryScope) String() string {
 
 // Logger defines the injectable logging interface, used on TokenHandlers.
 type Logger interface {
-	Debugf(format string, args ...interface{})
+	Debugf(format string, args ...any)
 }
 
-func logDebugf(logger Logger, format string, args ...interface{}) {
+func logDebugf(logger Logger, format string, args ...any) {
 	if logger == nil {
 		return
 	}
@@ -226,7 +232,7 @@ func NewTokenHandler(transport http.RoundTripper, creds CredentialStore, scope s
 // options structure.
 func NewTokenHandlerWithOptions(options TokenHandlerOptions) AuthenticationHandler {
 	handler := &tokenHandler{
-		transport:     options.Transport,
+		client:        NewHTTPClient(options.Transport),
 		creds:         options.Credentials,
 		offlineAccess: options.OfflineAccess,
 		forceOAuth:    options.ForceOAuth,
@@ -239,11 +245,25 @@ func NewTokenHandlerWithOptions(options TokenHandlerOptions) AuthenticationHandl
 	return handler
 }
 
-func (th *tokenHandler) client() *http.Client {
+// NewHTTPClient returns a client for challenge discovery and token requests.
+// Redirects stay on the origin of the initial request.
+func NewHTTPClient(transport http.RoundTripper) *http.Client {
 	return &http.Client{
-		Transport: th.transport,
-		Timeout:   15 * time.Second,
+		Transport:     transport,
+		Timeout:       15 * time.Second,
+		CheckRedirect: checkAuthRedirect,
 	}
+}
+
+func checkAuthRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	target := challenge.CanonicalOrigin(req.URL)
+	if req.URL.User != nil || target == "" || target != challenge.CanonicalOrigin(via[0].URL) {
+		return errors.New("refusing authentication redirect outside the initial origin or with userinfo")
+	}
+	return nil
 }
 
 func (th *tokenHandler) Scheme() string {
@@ -305,12 +325,7 @@ func (th *tokenHandler) getToken(ctx context.Context, params map[string]string, 
 }
 
 func hasScope(scopes []string, scope string) bool {
-	for _, s := range scopes {
-		if s == scope {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(scopes, scope)
 }
 
 type postTokenResponse struct {
@@ -354,14 +369,14 @@ func (th *tokenHandler) fetchTokenWithOAuth(ctx context.Context, realm *url.URL,
 		return "", time.Time{}, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := th.client().Do(req)
+	resp, err := th.client.Do(req)
 	if err != nil {
 		return "", time.Time{}, err
 	}
 	defer resp.Body.Close() //nolint:errcheck // Best-effort close; body already consumed.
 
 	if err := registryclient.HandleHTTPResponseError(resp); err != nil {
-		return "", time.Time{}, err
+		return "", time.Time{}, fmt.Errorf("token request: %s: %w", resp.Status, err)
 	}
 
 	decoder := json.NewDecoder(resp.Body)
@@ -436,14 +451,14 @@ func (th *tokenHandler) fetchTokenWithBasicAuth(ctx context.Context, realm *url.
 
 	req.URL.RawQuery = reqParams.Encode()
 
-	resp, err := th.client().Do(req)
+	resp, err := th.client.Do(req)
 	if err != nil {
 		return "", time.Time{}, err
 	}
 	defer resp.Body.Close() //nolint:errcheck // Best-effort close; body already consumed.
 
 	if err := registryclient.HandleHTTPResponseError(resp); err != nil {
-		return "", time.Time{}, err
+		return "", time.Time{}, fmt.Errorf("token request: %s: %w", resp.Status, err)
 	}
 
 	decoder := json.NewDecoder(resp.Body)

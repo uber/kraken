@@ -1,3 +1,8 @@
+// Copied from github.com/distribution/distribution v3.1.4,
+// internal/client/errors.go. Licensed under the Apache License,
+// Version 2.0. Modified by Uber Technologies, Inc.; the changes are listed
+// in internal/registryclient/doc.go.
+
 package registryclient
 
 import (
@@ -9,6 +14,10 @@ import (
 	"net/http"
 
 	"github.com/docker/distribution/registry/api/errcode"
+	// Registers the registry error codes (DIGEST_INVALID, ...) with errcode.
+	// The v2 module keeps them in this package; without it they all parse
+	// as "unknown".
+	_ "github.com/docker/distribution/registry/api/v2"
 	"github.com/uber/kraken/internal/registryclient/auth/challenge"
 )
 

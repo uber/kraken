@@ -1,7 +1,13 @@
+// Copied from github.com/distribution/distribution v3.1.4,
+// internal/client/auth/challenge/authchallenge_test.go. Licensed under the Apache License,
+// Version 2.0. Modified by Uber Technologies, Inc.; the changes are listed
+// in internal/registryclient/doc.go.
+
 package challenge
 
 import (
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"strings"
@@ -50,27 +56,26 @@ func TestAuthChallengeNormalization(t *testing.T) {
 func testAuthChallengeNormalization(t *testing.T, host string) {
 	scm := NewSimpleManager()
 
-	url, err := url.Parse(fmt.Sprintf("http://%s/v2/", host))
+	hostURL, err := url.Parse(fmt.Sprintf("https://%s/v2/", host))
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	resp := &http.Response{
 		Request: &http.Request{
-			URL: url,
+			URL: hostURL,
 		},
 		Header:     make(http.Header),
 		StatusCode: http.StatusUnauthorized,
 	}
-	resp.Header.Add("WWW-Authenticate", fmt.Sprintf("Bearer realm=\"https://%s/token\",service=\"registry.example.com\"", host))
+	resp.Header.Add("WWW-Authenticate", fmt.Sprintf(`Bearer realm="https://%s/token",service="registry.example.com"`, host))
 
 	err = scm.AddResponse(resp)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	lowered := *url
-	lowered.Host = strings.ToLower(lowered.Host)
+	lowered := *hostURL
 	lowered.Host = canonicalAddr(&lowered)
 	c, err := scm.GetChallenges(lowered)
 	if err != nil {
@@ -85,24 +90,24 @@ func testAuthChallengeNormalization(t *testing.T, host string) {
 func testAuthChallengeConcurrent(t *testing.T, host string) {
 	scm := NewSimpleManager()
 
-	url, err := url.Parse(fmt.Sprintf("http://%s/v2/", host))
+	hostURL, err := url.Parse(fmt.Sprintf("https://%s/v2/", host))
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	resp := &http.Response{
 		Request: &http.Request{
-			URL: url,
+			URL: hostURL,
 		},
 		Header:     make(http.Header),
 		StatusCode: http.StatusUnauthorized,
 	}
-	resp.Header.Add("WWW-Authenticate", fmt.Sprintf("Bearer realm=\"https://%s/token\",service=\"registry.example.com\"", host))
+	resp.Header.Add("WWW-Authenticate", fmt.Sprintf(`Bearer realm="https://%s/token",service="registry.example.com"`, host))
 	var s sync.WaitGroup
 	s.Add(2)
 	go func() {
 		defer s.Done()
-		for i := 0; i < 200; i++ {
+		for range 200 {
 			err = scm.AddResponse(resp)
 			if err != nil {
 				t.Error(err)
@@ -111,9 +116,9 @@ func testAuthChallengeConcurrent(t *testing.T, host string) {
 	}()
 	go func() {
 		defer s.Done()
-		lowered := *url
+		lowered := *hostURL
 		lowered.Host = strings.ToLower(lowered.Host)
-		for k := 0; k < 200; k++ {
+		for range 200 {
 			_, err := scm.GetChallenges(lowered)
 			if err != nil {
 				t.Error(err)
@@ -121,4 +126,78 @@ func testAuthChallengeConcurrent(t *testing.T, host string) {
 		}
 	}()
 	s.Wait()
+}
+
+func TestFilteringManager(t *testing.T) {
+	t.Parallel()
+
+	base := NewSimpleManager()
+	manager := NewFilteringManager(base, func(c Challenge) bool {
+		return c.Parameters["service"] == "keep.example.com"
+	})
+
+	endpoint, err := url.Parse("https://registry.example.com/v2/")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp := &http.Response{
+		Request: &http.Request{
+			URL: endpoint,
+		},
+		Header:     make(http.Header),
+		StatusCode: http.StatusUnauthorized,
+	}
+	resp.Header.Add("WWW-Authenticate", `Bearer realm="https://auth.example.com/token",service="keep.example.com"`)
+	resp.Header.Add("WWW-Authenticate", `Bearer realm="https://evil.example.net/token",service="drop.example.net"`)
+
+	if err := manager.AddResponse(resp); err != nil {
+		t.Fatal(err)
+	}
+
+	challenges, err := manager.GetChallenges(*endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(challenges) != 1 {
+		t.Fatalf("unexpected challenge count: got %d want 1", len(challenges))
+	}
+
+	if got := challenges[0].Parameters["service"]; got != "keep.example.com" {
+		t.Fatalf("unexpected surviving challenge service: %q", got)
+	}
+}
+
+func TestTrustedRealmOrigins(t *testing.T) {
+	const remote = "https://registry.example."
+	realms := []string{
+		"https://AUTH.example:443/", "https://auth.example", "https://my_registry:5443",
+		"https://ab--cd.internal", "https://bücher.example", "https://[0:0:0:0:0:0:0:1]",
+	}
+	got, err := TrustedRealmOrigins(remote, realms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]struct{}{
+		"https://auth.example": {}, "https://my_registry:5443": {}, "https://ab--cd.internal": {},
+		"https://xn--bcher-kva.example": {}, "https://[::1]": {},
+	}
+	if !maps.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+
+	for _, raw := range []string{
+		"", "auth.example", "https:", "http://auth.example", "https://*.example", "https://user@auth.example",
+		"https://auth1.example,auth2.example", "https://auth;example", "https://auth..example",
+		"https://.auth.example", "https://auth.example.", "https://bücher。。example",
+		"https://auth.example:", "https://auth.example:0", "https://auth.example:99999", "https://auth.example:0443",
+		"https://[fe80::1%25eth0]", "https://auth.example/path", "https://auth.example/%2F",
+		"https://auth.example?", "https://auth.example?q", "https://auth.example#", "https://auth.example#f",
+	} {
+		realms = []string{"https://valid.example", raw}
+		if _, err := TrustedRealmOrigins(remote, realms); err == nil || !strings.Contains(err.Error(), "proxy.trustedrealms[1]") {
+			t.Errorf("origin %q: got %v, want error for entry 1", raw, err)
+		}
+	}
 }

@@ -1,3 +1,8 @@
+// Copied from github.com/distribution/distribution v3.1.4,
+// internal/client/auth/api_version.go. Licensed under the Apache License,
+// Version 2.0. Modified by Uber Technologies, Inc.; the changes are listed
+// in internal/registryclient/doc.go.
+
 package auth
 
 import (
@@ -29,7 +34,7 @@ func APIVersions(resp *http.Response, versionHeader string) []APIVersion {
 	versions := []APIVersion{}
 	if versionHeader != "" {
 		for _, supportedVersions := range resp.Header[http.CanonicalHeaderKey(versionHeader)] {
-			for _, version := range strings.Fields(supportedVersions) {
+			for version := range strings.FieldsSeq(supportedVersions) {
 				versions = append(versions, ParseAPIVersion(version))
 			}
 		}

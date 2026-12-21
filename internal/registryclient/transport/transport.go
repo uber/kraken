@@ -1,3 +1,8 @@
+// Copied from github.com/distribution/distribution v3.1.4,
+// internal/client/transport/transport.go. Licensed under the Apache License,
+// Version 2.0. Modified by Uber Technologies, Inc.; the changes are listed
+// in internal/registryclient/doc.go.
+
 package transport
 
 import (
