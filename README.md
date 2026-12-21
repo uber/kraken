@@ -3,7 +3,7 @@
 <p align="center">
   <a href="https://github.com/uber/kraken/releases"><img src="https://img.shields.io/github/release/uber/kraken.svg?cache-control=no-cache" /></a>
   <a href="https://godoc.org/github.com/uber/kraken"><img src="https://godoc.org/github.com/uber/kraken?status.svg&cache-control=no-cache"></a>
-  <a href="https://deepwiki.com/uber/kraken"><img src="https://deepwiki.com/badge.svg?cache-control=no-cache" alt="Ask DeepWiki"></a>
+  <a href="https://deepwiki.com/uber/kraken"><img src="https://img.shields.io/badge/Ask-DeepWiki-blue.svg" alt="Ask DeepWiki"></a>
 </p>
 
 Kraken is a P2P-powered Docker registry that focuses on scalability and availability. It is
