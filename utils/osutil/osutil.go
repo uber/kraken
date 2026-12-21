@@ -38,7 +38,8 @@ func IsEmpty(dir string) (bool, error) {
 	return false, err
 }
 
-// ReadLines returns a list of lines in filename.
+// ReadLines returns a list of lines in f. Returns an error if reading f fails,
+// e.g. if a line is too long to be scanned.
 func ReadLines(f *os.File) ([]string, error) {
 	var lines []string
 	s := bufio.NewScanner(f)
@@ -46,6 +47,9 @@ func ReadLines(f *os.File) ([]string, error) {
 	for s.Scan() {
 		l := s.Text()
 		lines = append(lines, l)
+	}
+	if err := s.Err(); err != nil {
+		return nil, fmt.Errorf("scan: %s", err)
 	}
 	return lines, nil
 }
