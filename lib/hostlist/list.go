@@ -16,7 +16,9 @@ package hostlist
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -104,8 +106,8 @@ type nonLocalList struct {
 }
 
 // StripLocal wraps a List and filters out the local machine, if present. The
-// local machine is identified by both its hostname and ip address, concatenated
-// with port.
+// local machine is identified by both its hostname and ip addresses,
+// concatenated with port.
 //
 // If the local machine is the only member of list, then Resolve returns an empty
 // set.
@@ -128,7 +130,7 @@ func (l *nonLocalList) Resolve() stringset.Set {
 func getLocalNames() (stringset.Set, error) {
 	result := make(stringset.Set)
 
-	// Add all local IPv4 addresses.
+	// Add all local IP addresses.
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return nil, fmt.Errorf("interfaces: %s", err)
@@ -146,10 +148,12 @@ func getLocalNames() (stringset.Set, error) {
 			case *net.IPAddr:
 				ip = a.IP
 			}
-			ip = ip.To4()
 			if ip == nil {
 				continue
 			}
+			// String prints IPv4 addresses in dotted form regardless of
+			// their length, and IPv6 addresses in the form DNS lookups
+			// return them.
 			result.Add(ip.String())
 		}
 	}
@@ -164,20 +168,33 @@ func getLocalNames() (stringset.Set, error) {
 	return result, nil
 }
 
+// attachPortIfMissing attaches port to all names which do not already have a
+// port. IPv6 addresses are returned in "[ip]:port" format.
 func attachPortIfMissing(names stringset.Set, port int) (stringset.Set, error) {
 	result := make(stringset.Set)
 	for name := range names {
-		parts := strings.Split(name, ":")
-		switch len(parts) {
-		case 1:
-			// Name is in 'host' format -- attach port.
-			name = fmt.Sprintf("%s:%d", parts[0], port)
-		case 2:
-			// No-op, name is already in "ip:port" format.
-		default:
-			return nil, fmt.Errorf("invalid name format: %s, expected 'host' or 'ip:port'", name)
+		addr, err := attachPort(name, port)
+		if err != nil {
+			return nil, err
 		}
-		result.Add(name)
+		result.Add(addr)
 	}
 	return result, nil
+}
+
+func attachPort(name string, port int) (string, error) {
+	if _, _, err := net.SplitHostPort(name); err == nil {
+		// No-op, name is already in "host:port" or "[ipv6]:port" format.
+		return name, nil
+	}
+	host := strings.TrimSuffix(strings.TrimPrefix(name, "["), "]")
+	if strings.Contains(host, ":") {
+		// The only names which may contain colons are IPv6 addresses, as
+		// returned by DNS lookups.
+		if _, err := netip.ParseAddr(host); err != nil {
+			return "", fmt.Errorf(
+				"invalid name format: %s, expected 'host', 'ip' or 'host:port'", name)
+		}
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port)), nil
 }
