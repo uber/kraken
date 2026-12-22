@@ -107,12 +107,22 @@ func (c *BlobMemoryCache) Get(name string) *MemoryEntry {
 // No-op if entry is not present.
 // This operation uses a write lock for exclusive access.
 func (c *BlobMemoryCache) Remove(name string) {
+	c.remove(name, nil)
+}
+
+// RemoveIfCurrent removes only the entry that the caller processed. A drain
+// can finish after the old entry expired and the same name was cached again.
+func (c *BlobMemoryCache) RemoveIfCurrent(entry *MemoryEntry) {
+	c.remove(entry.Name, entry)
+}
+
+func (c *BlobMemoryCache) remove(name string, expected *MemoryEntry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	entry, exists := c.entries[name]
-	if !exists {
-		return // No-op
+	if !exists || (expected != nil && entry != expected) {
+		return
 	}
 
 	delete(c.entries, name)

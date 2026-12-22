@@ -429,7 +429,7 @@ func (s *CAStore) drainNext() {
 			})
 			return
 		}
-		s.memCache.Remove(item.entry.Name)
+		s.memCache.RemoveIfCurrent(item.entry)
 		s.stats.Counter("drain_error").Inc(1)
 		log.With("name", item.entry.Name, "drain_errors", errors.Join(append(item.errs, err)...)).
 			Errorf("Failed to drain blob from mem cache to disk after %v retries", s.config.MemoryCache.DrainMaxRetries)
@@ -437,7 +437,7 @@ func (s *CAStore) drainNext() {
 	}
 
 	s.drain.histogram.RecordDuration(s.clk.Now().Sub(item.entry.CreatedAt))
-	s.memCache.Remove(item.entry.Name)
+	s.memCache.RemoveIfCurrent(item.entry)
 }
 
 func (s *CAStore) writeDrainItemToDisk(entry *cache.MemoryEntry) error {

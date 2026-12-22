@@ -986,6 +986,44 @@ func TestCAStore_ConcurrentDuplicateWrites(t *testing.T) {
 	require.True(s.CheckInMemCache(name), "Entry should be in cache")
 }
 
+func TestCAStore_DrainPreservesReplacement(t *testing.T) {
+	config, cleanup := CAStoreConfigFixture()
+	defer cleanup()
+	config.MemoryCache = MemoryCacheConfig{
+		Enabled:      true,
+		MaxSize:      1 << 20,
+		DrainWorkers: 1,
+		TTL:          time.Hour,
+		TTLInterval:  time.Hour,
+	}
+	// Keep the background worker parked and drain the original item explicitly.
+	s, err := newCAStore(config, tally.NoopScope, clock.NewMock())
+	require.NoError(t, err)
+	defer s.Close()
+
+	blob := core.SizedBlobFixture(1024, 256)
+	name := blob.Digest.Hex()
+	size := uint64(len(blob.Content))
+	write := func(w FileReadWriter) error {
+		_, err := w.Write(blob.Content)
+		return err
+	}
+	require.NoError(t, s.WriteBlobToCacheWithMetaInfo(name, size, write, 256))
+	original := s.memCache.Get(name)
+	require.NotNil(t, original)
+
+	// TTL eviction leaves a queued drain holding the old entry.
+	s.memCache.RemoveBatch([]string{name})
+	require.NoError(t, s.WriteBlobToCacheWithMetaInfo(name, size, write, 256))
+	replacement := s.memCache.Get(name)
+	require.NotNil(t, replacement)
+	require.NotSame(t, original, replacement)
+
+	s.drainNext()
+	require.Same(t, replacement, s.memCache.Get(name))
+	require.Equal(t, size, s.memCache.TotalBytes())
+}
+
 func TestCAStore_DrainWorkers(t *testing.T) {
 	tests := []struct {
 		name            string
