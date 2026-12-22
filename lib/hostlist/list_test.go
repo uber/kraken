@@ -38,9 +38,21 @@ func TestAttachPortIfMissing(t *testing.T) {
 	require.Equal(t, stringset.New("x:7", "y:5", "z:7"), addrs)
 }
 
+func TestAttachPortIfMissingIPv6(t *testing.T) {
+	names := stringset.New("::1", "fdc4:f303:9324::254", "[2001:db8::1]", "[2001:db8::2]:5")
+	addrs, err := attachPortIfMissing(names, 7)
+	require.NoError(t, err)
+	require.Equal(t, stringset.New(
+		"[::1]:7", "[fdc4:f303:9324::254]:7", "[2001:db8::1]:7", "[2001:db8::2]:5"), addrs)
+}
+
 func TestAttachPortIfMissingError(t *testing.T) {
-	_, err := attachPortIfMissing(stringset.New("a:b:c"), 7)
-	require.Error(t, err)
+	for _, name := range []string{"a:b:c", "x:5:6", "[a:b:c]"} {
+		t.Run(name, func(t *testing.T) {
+			_, err := attachPortIfMissing(stringset.New(name), 7)
+			require.Error(t, err)
+		})
+	}
 }
 
 func TestInvalidConfig(t *testing.T) {
@@ -69,4 +81,22 @@ func TestStripLocalRemovesLocalIP(t *testing.T) {
 	require.NoError(err)
 
 	require.ElementsMatch([]string{"127.0.0.1:81", "a:80"}, stripped.Resolve().ToSlice())
+}
+
+func TestStripLocalRemovesLocalIPv6(t *testing.T) {
+	require := require.New(t)
+
+	names, err := getLocalNames()
+	require.NoError(err)
+	if !names.Has("::1") {
+		t.Skip("no IPv6 loopback address on this machine")
+	}
+
+	l, err := New(Config{Static: []string{"[::1]:80", "[::1]:81", "a:80"}})
+	require.NoError(err)
+
+	stripped, err := StripLocal(l, 80)
+	require.NoError(err)
+
+	require.ElementsMatch([]string{"[::1]:81", "a:80"}, stripped.Resolve().ToSlice())
 }
