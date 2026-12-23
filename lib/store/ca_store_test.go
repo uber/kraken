@@ -20,6 +20,7 @@ import (
 	"math"
 	"os"
 	"path"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"testing"
@@ -1507,4 +1508,22 @@ func BenchmarkGetCacheFileMetadata_MemoryCache(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestCAStoreCacheCapacityPercent(t *testing.T) {
+	const budget = 64 << 20
+	previous := debug.SetMemoryLimit(budget)
+	defer debug.SetMemoryLimit(previous)
+	config, cleanup := CAStoreConfigFixture()
+	defer cleanup()
+	config.MemoryCache = MemoryCacheConfig{Enabled: true, CapacityPercent: 50}
+	stats := tally.NewTestScope("", nil)
+	s, err := NewCAStore(config, stats)
+	require.NoError(t, err)
+	defer s.Close()
+	gauge := stats.Snapshot().Gauges()["blob_memory_cache.capacity_bytes+module=castore"]
+	require.NotNil(t, gauge)
+	require.Equal(t, float64(budget/2), gauge.Value())
+	require.False(t, s.memCache.TryReserve(budget/2+1))
+	require.True(t, s.memCache.TryReserve(budget/2))
 }

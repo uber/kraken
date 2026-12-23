@@ -29,6 +29,7 @@ type Volume struct {
 type MemoryCacheConfig struct {
 	Enabled         bool          `yaml:"enabled"`
 	MaxSize         uint64        `yaml:"max_size"`
+	CapacityPercent int           `yaml:"capacity_percent"`
 	DrainWorkers    int           `yaml:"drain_workers"`
 	DrainMaxRetries int           `yaml:"drain_max_retries"`
 	TTL             time.Duration `yaml:"ttl"`

@@ -39,7 +39,8 @@ type blob struct {
 	sliceMu        sync.RWMutex // Synchronizes access to data's slice.
 }
 
-func newStore(config *Config, stats tally.Scope) (*store, error) {
+func newStore(input *Config, stats tally.Scope) (*store, error) {
+	config := *input
 	err := config.applyDefaults()
 	if err != nil {
 		return nil, err
@@ -60,6 +61,7 @@ func newStore(config *Config, stats tally.Scope) (*store, error) {
 		stats:      stats,
 	}
 
+	stats.Gauge("capacity_bytes").Update(float64(s.capacity))
 	s.emitUsageMetrics()
 	return s, nil
 }

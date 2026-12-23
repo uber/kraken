@@ -58,9 +58,11 @@ func NewBlobMemoryCache(
 	config BlobMemoryCacheConfig,
 	stats tally.Scope,
 ) *BlobMemoryCache {
+	stats = stats.SubScope("blob_memory_cache")
+	stats.Gauge("capacity_bytes").Update(float64(config.MaxSize))
 	return &BlobMemoryCache{
 		config:  config,
-		stats:   stats.SubScope("blob_memory_cache"),
+		stats:   stats,
 		entries: make(map[string]*MemoryEntry),
 	}
 }

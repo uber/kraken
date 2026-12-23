@@ -31,6 +31,7 @@ import (
 	"github.com/uber/kraken/core"
 	"github.com/uber/kraken/lib/hrw"
 	"github.com/uber/kraken/lib/store/base"
+	"github.com/uber/kraken/lib/store/internal/memcapacity"
 	"github.com/uber/kraken/lib/store/metadata"
 	"github.com/uber/kraken/utils/cache"
 	"github.com/uber/kraken/utils/closers"
@@ -84,6 +85,13 @@ func NewCAStore(config CAStoreConfig, stats tally.Scope) (*CAStore, error) {
 // newCAStore creates a new CAStore with clock injected
 func newCAStore(config CAStoreConfig, stats tally.Scope, clk clock.Clock) (*CAStore, error) {
 	config = config.applyDefaults()
+	if c := &config.MemoryCache; c.Enabled {
+		size, err := memcapacity.Resolve(c.MaxSize, c.CapacityPercent, 0)
+		if err != nil {
+			return nil, fmt.Errorf("memory_cache: %w", err)
+		}
+		c.MaxSize = size
+	}
 
 	stats = stats.Tagged(map[string]string{
 		"module": "castore",
