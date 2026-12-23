@@ -22,6 +22,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"math/big"
 	"net/http"
 	"os"
@@ -259,6 +260,42 @@ func TestTLSClientFallbackError(t *testing.T) {
 	_, err = Get("https://some-non-existent-addr/", SendTLS(tls), EnableHTTPFallback())
 	require.Error(err)
 	require.ErrorContains(err, "failed to fallback https to http")
+}
+
+func TestTLSTransportConnectionReuse(t *testing.T) {
+	tests := []struct {
+		desc      string
+		option    func(*tls.Config) SendOption
+		wantConns int32
+	}{
+		{"SendTLS opens a connection per request", SendTLS, 3},
+		{"NewSendTLSTransport reuses a connection", NewSendTLSTransport, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.desc, func(t *testing.T) {
+			require := require.New(t)
+
+			addr, config, conns, stop := testutil.StartTLSServer(okHandler(t))
+			defer stop()
+
+			opt := tt.option(config)
+			for i := 0; i < 3; i++ {
+				resp, err := Get("https://"+addr, opt)
+				require.NoError(err)
+				_, err = io.Copy(io.Discard, resp.Body)
+				require.NoError(err)
+				require.NoError(resp.Body.Close())
+			}
+			require.Equal(tt.wantConns, conns.Load())
+		})
+	}
+}
+
+func okHandler(t *testing.T) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		_, err := fmt.Fprintln(w, "OK")
+		require.NoError(t, err)
+	}
 }
 
 func TestStartCertExpiryMonitor(t *testing.T) {
