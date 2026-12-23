@@ -69,6 +69,10 @@ RUN chmod +x /usr/bin/kraken-build-index && \
     chmod +x /usr/bin/kraken-testfs && \
     chmod +x /usr/bin/kraken-tracker
 
+# The embedded registry exports OpenTelemetry traces to localhost by default.
+# Override this variable to send them to a collector.
+ENV OTEL_TRACES_EXPORTER=none
+
 USER ${USERNAME}
 
 WORKDIR /etc/kraken

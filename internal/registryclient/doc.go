@@ -23,10 +23,7 @@
 //
 //   - Every file has a header that names its upstream source.
 //   - The root package is named registryclient, not client.
-//   - Import paths point at this copy. errcode and testutil come from
-//     github.com/docker/distribution (v2), not from v3.
-//   - errors.go has a blank import of the v2 registry/api/v2 package. In the
-//     v2 module, that package registers the registry error codes.
+//   - Import paths point at this copy.
 //   - auth/session.go wraps token request errors with the HTTP status.
 //   - auth/session.go and auth/session_test.go have nolint comments on
 //     deferred Body.Close calls.
