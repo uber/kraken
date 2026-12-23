@@ -15,6 +15,7 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -656,6 +657,130 @@ func TestTTLBasedCleanupLowerThreshold(t *testing.T) {
 			names, err := op.ListNames()
 			require.NoError(err)
 			require.Len(names, numFiles-tt.wantDeleted)
+		})
+	}
+}
+
+// TestTTLBasedCleanupLowerThresholdCountsOnlyDeletedBytes checks that the lower
+// threshold is reached by bytes that were actually deleted, not by every byte
+// that was scanned.
+//
+// Files are named "<index>-<kind>" and are scanned in name order, so the pattern
+// of a case is the scan order. The TTL is disabled, so only the mock clock
+// decides whether a file is idle. The test does not depend on the wall clock.
+func TestTTLBasedCleanupLowerThresholdCountsOnlyDeletedBytes(t *testing.T) {
+	const (
+		fileSize       = 10
+		diskTotalBytes = 1000
+		tti            = time.Hour
+
+		// Kinds of files used in the patterns.
+		expired   = 'E' // Idle for longer than tti and deletable.
+		fresh     = 'F' // Accessed after the clock moved, must be kept.
+		persisted = 'P' // Idle for longer than tti, but delete fails with ErrFilePersisted.
+	)
+
+	for name, tt := range map[string]struct {
+		givePattern        string
+		giveDiskUsedBytes  uint64
+		giveLowerThreshold int
+		// Number of expired files deleted, taken in scan order.
+		wantDeleted int
+	}{
+		"fresh files scanned before the expired ones": {
+			givePattern:        strings.Repeat(string(fresh), 10) + strings.Repeat(string(expired), 10),
+			giveDiskUsedBytes:  500, // 50%, the 40% target needs 100 bytes freed.
+			giveLowerThreshold: 40,
+			wantDeleted:        10,
+		},
+		"fresh files interleaved with expired ones": {
+			givePattern:        strings.Repeat(string(fresh)+string(expired), 10),
+			giveDiskUsedBytes:  500,
+			giveLowerThreshold: 40,
+			wantDeleted:        10,
+		},
+		"stops exactly at the lower threshold": {
+			givePattern:        string(fresh) + strings.Repeat(string(expired), 19),
+			giveDiskUsedBytes:  500,
+			giveLowerThreshold: 40,
+			wantDeleted:        10,
+		},
+		"persisted files do not count as freed": {
+			givePattern:        strings.Repeat(string(persisted), 10) + strings.Repeat(string(expired), 10),
+			giveDiskUsedBytes:  500,
+			giveLowerThreshold: 40,
+			wantDeleted:        10,
+		},
+		"does not wrap around when scanned bytes exceed used bytes": {
+			givePattern:        strings.Repeat(string(expired), 20), // 200 bytes scanned.
+			giveDiskUsedBytes:  100,                                 // 10%, the 5% target needs 50 bytes freed.
+			giveLowerThreshold: 5,
+			wantDeleted:        5,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			require := require.New(t)
+
+			clk := mockClockFixture()
+			m := newCleanupManager(clk, tally.NoopScope)
+			defer m.stop()
+			m.diskUsage = func() (diskspaceutil.UsageInfo, error) {
+				return diskspaceutil.UsageInfo{
+					TotalBytes: diskTotalBytes,
+					UsedBytes:  tt.giveDiskUsedBytes,
+					FreeBytes:  diskTotalBytes - tt.giveDiskUsedBytes,
+				}, nil
+			}
+
+			state, op, cleanup := fileOpFixture(clk)
+			defer cleanup()
+
+			names := make([]string, 0, len(tt.givePattern))
+			for i, kind := range tt.givePattern {
+				names = append(names, fmt.Sprintf("%02d-%c", i, kind))
+			}
+
+			// Files that will be idle are created before the clock moves.
+			for i, kind := range tt.givePattern {
+				if kind == fresh {
+					continue
+				}
+				require.NoError(op.CreateFile(names[i], state, fileSize))
+				if kind == persisted {
+					_, err := op.SetFileMetadata(names[i], metadata.NewPersist(true))
+					require.NoError(err)
+				}
+			}
+			clk.Add(tti + time.Second)
+			for i, kind := range tt.givePattern {
+				if kind == fresh {
+					require.NoError(op.CreateFile(names[i], state, fileSize))
+				}
+			}
+
+			// The scan order is the order of the pattern.
+			listed, err := op.ListNames()
+			require.NoError(err)
+			require.Equal(names, listed)
+
+			scanned, err := m.ttlBasedCleanup(op, tti, 0 /* ttl disabled */, tt.giveLowerThreshold)
+			require.NoError(err)
+			require.Equal(int64(len(tt.givePattern)*fileSize), scanned)
+
+			remaining := tt.wantDeleted
+			for i, kind := range tt.givePattern {
+				wantGone := kind == expired && remaining > 0
+				if wantGone {
+					remaining--
+				}
+				_, err := op.GetFileStat(names[i])
+				if wantGone {
+					require.True(os.IsNotExist(err), "%s should have been deleted, got err: %v", names[i], err)
+				} else {
+					require.NoError(err, "%s should have been kept", names[i])
+				}
+			}
+			require.Zero(remaining, "pattern has fewer expired files than wantDeleted")
 		})
 	}
 }

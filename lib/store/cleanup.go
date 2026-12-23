@@ -299,6 +299,13 @@ func (m *cleanupManager) customPolicyBasedCleanup(op base.FileOp, config Cleanup
 	return totalUsage, nil
 }
 
+// ttlBasedCleanup deletes files idle for longer than tti, or older than ttl when
+// ttl > 0. If aggroUtilLowerThreshold is set and disk usage is available, it
+// stops deleting once the bytes it actually deleted bring disk usage down to
+// that percentage. Files that are kept, persisted or fail to delete free no
+// space and do not count towards it.
+// It returns the total size of all scanned files, i.e. the size of op BEFORE
+// cleanup.
 func (m *cleanupManager) ttlBasedCleanup(
 	op base.FileOp, tti time.Duration, ttl time.Duration, aggroUtilLowerThreshold int) (scannedBytes int64, err error) {
 
@@ -320,6 +327,9 @@ func (m *cleanupManager) ttlBasedCleanup(
 	if err != nil {
 		return 0, fmt.Errorf("list names: %s", err)
 	}
+	// Bytes freed by successful deletes only. scannedBytes also counts files that
+	// were kept, so it must not be used to decide whether the target is reached.
+	var deletedBytes uint64
 	for _, name := range names {
 		info, err := op.GetFileStat(name)
 		if err != nil {
@@ -331,9 +341,17 @@ func (m *cleanupManager) ttlBasedCleanup(
 			log.With("name", name).Errorf("Error checking if file expired: %s", err)
 		}
 
-		lowThresholdBreached := respectLowThreshold && ((dInfo.UsedBytes - uint64(scannedBytes)) <= lowThresholdBytes)
+		// Only bytes that were actually deleted count towards the lower threshold.
+		// Fresh, persisted and undeletable files are scanned too, but they free no
+		// space. Compare by adding to the target instead of subtracting from the
+		// used bytes: the subtraction wraps around when the scanned size exceeds
+		// the reported disk usage.
+		lowThresholdBreached := respectLowThreshold && dInfo.UsedBytes <= lowThresholdBytes+deletedBytes
 		if ready && !lowThresholdBreached {
-			if err := op.DeleteFile(name); err != nil && err != base.ErrFilePersisted {
+			err := op.DeleteFile(name)
+			if err == nil {
+				deletedBytes += uint64(info.Size())
+			} else if err != base.ErrFilePersisted {
 				log.With("name", name).Errorf("Error deleting expired file: %s", err)
 			}
 		}
