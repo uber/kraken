@@ -423,6 +423,18 @@ func Delete(url string, options ...SendOption) (*http.Response, error) {
 	return Send("DELETE", url, options...)
 }
 
+// DiscardBody reads and closes the body of resp if err is nil, and returns err.
+func DiscardBody(resp *http.Response, err error) error {
+	if err != nil {
+		return err
+	}
+	defer closers.Close(resp.Body)
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		log.Debugf("Failed to discard response body: %s", err)
+	}
+	return nil
+}
+
 // PollAccepted wraps GET requests for endpoints which require 202-polling.
 func PollAccepted(
 	url string, b backoff.BackOff, options ...SendOption,

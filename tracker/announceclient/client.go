@@ -94,10 +94,10 @@ func getEndpoint(version int, addr string, h core.InfoHash) (method, url string)
 
 func (c *client) CheckReadiness() error {
 	addr := c.ring.Locations(backend.ReadinessCheckDigest)[0]
-	_, err := httputil.Get(
+	err := httputil.DiscardBody(httputil.Get(
 		fmt.Sprintf("http://%s/readiness", addr),
 		httputil.SendTimeout(5*time.Second),
-		httputil.SendTLS(c.tls))
+		httputil.SendTLS(c.tls)))
 	if err != nil {
 		return fmt.Errorf("tracker not ready: %v", err)
 	}
