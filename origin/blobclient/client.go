@@ -74,6 +74,7 @@ type HTTPClient struct {
 	addr      string
 	chunkSize uint64
 	tls       *tls.Config
+	sendTLS   httputil.SendOption
 	tracer    trace.Tracer
 }
 
@@ -87,7 +88,11 @@ func WithChunkSize(s uint64) Option {
 
 // WithTLS configures an HTTPClient with tls configuration.
 func WithTLS(tls *tls.Config) Option {
-	return func(c *HTTPClient) { c.tls = tls }
+	sendTLS := httputil.NewSendTLSTransport(tls)
+	return func(c *HTTPClient) {
+		c.tls = tls
+		c.sendTLS = sendTLS
+	}
 }
 
 // New returns a new HTTPClient scoped to addr.
@@ -95,6 +100,7 @@ func New(addr string, opts ...Option) *HTTPClient {
 	c := &HTTPClient{
 		addr:      addr,
 		chunkSize: 32 * memsize.MB,
+		sendTLS:   httputil.SendNoop(),
 		tracer:    otel.Tracer("kraken-origin-client"),
 	}
 	for _, opt := range opts {
@@ -112,7 +118,7 @@ func (c *HTTPClient) CheckReadiness() error {
 	err := httputil.DiscardBody(httputil.Get(
 		fmt.Sprintf("http://%s/readiness", c.addr),
 		httputil.SendTimeout(5*time.Second),
-		httputil.SendTLS(c.tls)))
+		c.sendTLS))
 	if err != nil {
 		return fmt.Errorf("origin not ready: %v", err)
 	}
@@ -124,7 +130,7 @@ func (c *HTTPClient) Locations(d core.Digest) ([]string, error) {
 	r, err := httputil.Get(
 		fmt.Sprintf("http://%s/blobs/%s/locations", c.addr, d),
 		httputil.SendTimeout(5*time.Second),
-		httputil.SendTLS(c.tls))
+		c.sendTLS)
 	if err != nil {
 		return nil, err
 	}
@@ -163,7 +169,7 @@ func (c *HTTPClient) stat(namespace string, d core.Digest, local bool) (*core.Bl
 	r, err := httputil.Head(
 		u,
 		httputil.SendTimeout(15*time.Second),
-		httputil.SendTLS(c.tls))
+		c.sendTLS)
 	if err != nil {
 		if httputil.IsNotFound(err) {
 			return nil, ErrBlobNotFound
@@ -186,14 +192,14 @@ func (c *HTTPClient) DeleteBlob(d core.Digest) error {
 	err := httputil.DiscardBody(httputil.Delete(
 		fmt.Sprintf("http://%s/internal/blobs/%s", c.addr, d),
 		httputil.SendAcceptedCodes(http.StatusAccepted),
-		httputil.SendTLS(c.tls)))
+		c.sendTLS))
 	return err
 }
 
 // TransferBlob uploads a blob to a single origin server. Unlike its cousin UploadBlob,
 // TransferBlob is an internal API which does not replicate the blob.
 func (c *HTTPClient) TransferBlob(d core.Digest, blob io.Reader, size uint64) error {
-	tc := newTransferClient(c.addr, c.tls)
+	tc := newTransferClient(c.addr, c.sendTLS)
 	return runChunkedUpload(tc, d, blob, size, int64(c.chunkSize))
 }
 
@@ -211,7 +217,7 @@ func (c *HTTPClient) UploadBlob(ctx context.Context, namespace string, d core.Di
 	)
 	defer span.End()
 
-	uc := newUploadClientWithContext(ctx, c.addr, namespace, _publicUpload, 0, c.tls)
+	uc := newUploadClientWithContext(ctx, c.addr, namespace, _publicUpload, 0, c.sendTLS)
 	if err := runChunkedUpload(uc, d, blob, size, int64(c.chunkSize)); err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "upload failed")
@@ -227,7 +233,7 @@ func (c *HTTPClient) UploadBlob(ctx context.Context, namespace string, d core.Di
 func (c *HTTPClient) DuplicateUploadBlob(
 	namespace string, d core.Digest, blob io.Reader, size uint64, delay time.Duration,
 ) error {
-	uc := newUploadClient(c.addr, namespace, _duplicateUpload, delay, c.tls)
+	uc := newUploadClient(c.addr, namespace, _duplicateUpload, delay, c.sendTLS)
 	return runChunkedUpload(uc, d, blob, size, int64(c.chunkSize))
 }
 
@@ -251,7 +257,7 @@ func (c *HTTPClient) DownloadBlob(ctx context.Context, namespace string, d core.
 	r, err := httputil.Get(
 		fmt.Sprintf("http://%s/namespace/%s/blobs/%s", c.addr, url.PathEscape(namespace), d),
 		httputil.SendContext(ctx),
-		httputil.SendTLS(c.tls))
+		c.sendTLS)
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "download request failed")
@@ -277,7 +283,7 @@ func (c *HTTPClient) PrefetchBlob(namespace string, d core.Digest) error {
 	r, err := httputil.Post(
 		fmt.Sprintf("http://%s/namespace/%s/blobs/%s/prefetch", c.addr, url.PathEscape(namespace), d),
 		httputil.SendAcceptedCodes(http.StatusOK, http.StatusAccepted),
-		httputil.SendTLS(c.tls))
+		c.sendTLS)
 	if err != nil {
 		return err
 	}
@@ -292,7 +298,7 @@ func (c *HTTPClient) ReplicateToRemote(namespace string, d core.Digest, remoteDN
 	err := httputil.DiscardBody(httputil.Post(
 		fmt.Sprintf("http://%s/namespace/%s/blobs/%s/remote/%s",
 			c.addr, url.PathEscape(namespace), d, remoteDNS),
-		httputil.SendTLS(c.tls)))
+		c.sendTLS))
 	return err
 }
 
@@ -305,7 +311,7 @@ func (c *HTTPClient) GetMetaInfo(namespace string, d core.Digest) (*core.MetaInf
 		fmt.Sprintf("http://%s/internal/namespace/%s/blobs/%s/metainfo",
 			c.addr, url.PathEscape(namespace), d),
 		httputil.SendTimeout(15*time.Second),
-		httputil.SendTLS(c.tls))
+		c.sendTLS)
 	if err != nil {
 		return nil, err
 	}
@@ -326,7 +332,7 @@ func (c *HTTPClient) GetMetaInfo(namespace string, d core.Digest) (*core.MetaInf
 func (c *HTTPClient) OverwriteMetaInfo(d core.Digest, pieceLength int64) error {
 	err := httputil.DiscardBody(httputil.Post(
 		fmt.Sprintf("http://%s/internal/blobs/%s/metainfo?piece_length=%d", c.addr, d, pieceLength),
-		httputil.SendTLS(c.tls)))
+		c.sendTLS))
 	return err
 }
 
@@ -336,7 +342,7 @@ func (c *HTTPClient) GetPeerContext() (core.PeerContext, error) {
 	r, err := httputil.Get(
 		fmt.Sprintf("http://%s/internal/peercontext", c.addr),
 		httputil.SendTimeout(5*time.Second),
-		httputil.SendTLS(c.tls))
+		c.sendTLS)
 	if err != nil {
 		return pctx, err
 	}
@@ -354,6 +360,6 @@ func (c *HTTPClient) ForceCleanup(ttl time.Duration) error {
 	err := httputil.DiscardBody(httputil.Post(
 		fmt.Sprintf("http://%s/forcecleanup?%s", c.addr, v.Encode()),
 		httputil.SendTimeout(2*time.Minute),
-		httputil.SendTLS(c.tls)))
+		c.sendTLS))
 	return err
 }
