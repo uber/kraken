@@ -17,8 +17,8 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"uuid"
 
+	"github.com/google/uuid"
 	"github.com/uber/kraken/core"
 	"github.com/uber/kraken/lib/dockerregistry/transfer"
 	"github.com/uber/kraken/lib/store"

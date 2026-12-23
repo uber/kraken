@@ -23,9 +23,9 @@ import (
 	"path"
 	"sync"
 	"time"
-	"uuid"
 
 	"github.com/andres-erbsen/clock"
+	"github.com/google/uuid"
 	"github.com/spaolacci/murmur3"
 	"github.com/uber-go/tally"
 	"github.com/uber/kraken/core"

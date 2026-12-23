@@ -17,9 +17,9 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"uuid"
 
 	"github.com/andres-erbsen/clock"
+	"github.com/google/uuid"
 	"github.com/uber-go/tally"
 	"github.com/uber/kraken/lib/store/base"
 	"github.com/uber/kraken/utils/closers"

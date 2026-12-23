@@ -18,8 +18,8 @@ import (
 	"fmt"
 	"os"
 	"time"
-	"uuid"
 
+	"github.com/google/uuid"
 	"github.com/uber/kraken/build-index/tagclient"
 	"github.com/uber/kraken/core"
 	"github.com/uber/kraken/lib/observability"

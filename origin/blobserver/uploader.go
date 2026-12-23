@@ -17,8 +17,8 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"uuid"
 
+	"github.com/google/uuid"
 	"github.com/uber/kraken/core"
 	"github.com/uber/kraken/lib/store"
 	"github.com/uber/kraken/utils/closers"
