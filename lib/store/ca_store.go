@@ -49,11 +49,30 @@ type drainItem struct {
 	entry   *cache.MemoryEntry
 	retries int
 	errs    []error
+
+	// cancelled is guarded by drain.mu. DeleteCacheFile sets it for
+	// in-flight items so the worker does not retry the write or evict a
+	// newer entry for the same name when it finishes.
+	cancelled bool
+	// done is closed when the item will make no further writes: by the
+	// worker when an in-flight item finishes, or by DeleteCacheFile when
+	// it removes a still-queued item.
+	done chan struct{}
 }
 
 type drain struct {
-	queue     *list.List
-	mu        sync.Mutex
+	queue *list.List
+	// inflight tracks items a worker has dequeued but not yet finished,
+	// keyed by blob name. A set per name is needed because duplicate
+	// queued items for one name can be in flight simultaneously when
+	// DrainWorkers > 1. Guarded by mu.
+	inflight map[string]map[*drainItem]struct{}
+	mu       sync.Mutex
+	// deleteMu serializes memory-aware DeleteCacheFile calls so that
+	// concurrent deletes of the same blob linearize (exactly one of them
+	// observes the memory copy) even while one waits for an in-flight
+	// drain write to finish.
+	deleteMu  sync.Mutex
 	stopChan  chan struct{}
 	wg        sync.WaitGroup
 	histogram tally.Histogram
@@ -144,6 +163,7 @@ func startDrainWorkers(cas *CAStore) {
 		histogram: cas.stats.Histogram("drain_duration", drainDurationBuckets),
 		stopChan:  make(chan struct{}),
 		queue:     list.New(),
+		inflight:  make(map[string]map[*drainItem]struct{}),
 	}
 	for range cas.config.MemoryCache.DrainWorkers {
 		cas.drain.wg.Add(1)
@@ -279,17 +299,28 @@ func (s *CAStore) addToMemoryCache(
 		CreatedAt: s.clk.Now(),
 	}
 
-	if added := s.memCache.Add(entry); !added {
+	// Hold drain.mu across the cache add and the enqueue so that a
+	// concurrent DeleteCacheFile can never observe the entry in memory
+	// without its queued disk write (which would then resurrect the blob
+	// after the delete returned). Lock order is always drain.mu before
+	// the cache lock; DeleteCacheFile uses the same order.
+	s.drain.mu.Lock()
+	added := s.memCache.Add(entry)
+	if added {
+		s.enqueueDrainItemLocked(&drainItem{
+			entry:   entry,
+			retries: 0,
+		})
+	}
+	s.drain.mu.Unlock()
+
+	if !added {
 		// Multiple goroutines are trying to add the same blob (which should never happen).
 		return fmt.Errorf("entry already in in-memory cache")
 	}
 
 	log.With("name", name, "size", entry.Size(), "cap", cap(data)).Debug("successfully added to cache")
 
-	s.addItemForDiskSync(&drainItem{
-		entry:   entry,
-		retries: 0,
-	})
 	return nil
 }
 
@@ -330,6 +361,15 @@ func (s *CAStore) GenerateMetadataFromFile(name string, pieceLength int64) error
 func (s *CAStore) addItemForDiskSync(item *drainItem) {
 	s.drain.mu.Lock()
 	defer s.drain.mu.Unlock()
+	s.enqueueDrainItemLocked(item)
+}
+
+// enqueueDrainItemLocked queues item for disk sync. Callers must hold
+// s.drain.mu.
+func (s *CAStore) enqueueDrainItemLocked(item *drainItem) {
+	if item.done == nil {
+		item.done = make(chan struct{})
+	}
 	s.drain.queue.PushBack(item)
 }
 
@@ -410,6 +450,21 @@ func (s *CAStore) dequeueNextDrainItem() *drainItem {
 		// Shouldn't happen, but good to check
 		return nil
 	}
+	if item.done == nil {
+		item.done = make(chan struct{})
+	}
+	// Register as in flight in the same lock hold that removes the item
+	// from the queue, so DeleteCacheFile always finds the item either
+	// queued or in flight, never in neither.
+	if s.drain.inflight == nil {
+		s.drain.inflight = make(map[string]map[*drainItem]struct{})
+	}
+	set := s.drain.inflight[item.entry.Name]
+	if set == nil {
+		set = make(map[*drainItem]struct{})
+		s.drain.inflight[item.entry.Name] = set
+	}
+	set[item] = struct{}{}
 	return item
 }
 
@@ -418,26 +473,63 @@ func (s *CAStore) drainNext() {
 	if item == nil {
 		return
 	}
+	s.drainItem(item)
+}
 
-	err := s.writeDrainItemToDisk(item.entry)
-	if err != nil {
-		if item.retries < s.config.MemoryCache.DrainMaxRetries {
-			s.addItemForDiskSync(&drainItem{
-				entry:   item.entry,
-				retries: item.retries + 1,
-				errs:    append(item.errs, err),
-			})
-			return
-		}
-		s.memCache.Remove(item.entry.Name)
-		s.stats.Counter("drain_error").Inc(1)
-		log.With("name", item.entry.Name, "drain_errors", errors.Join(append(item.errs, err)...)).
-			Errorf("Failed to drain blob from mem cache to disk after %v retries", s.config.MemoryCache.DrainMaxRetries)
-		return
+// drainItem writes one dequeued item to disk and settles its bookkeeping.
+// It is split from drainNext so tests can hold an item in flight while a
+// delete runs against it.
+func (s *CAStore) drainItem(item *drainItem) {
+	s.drain.mu.Lock()
+	cancelled := item.cancelled
+	s.drain.mu.Unlock()
+
+	var err error
+	if !cancelled {
+		err = s.writeDrainItemToDisk(item.entry)
 	}
 
-	s.drain.histogram.RecordDuration(s.clk.Now().Sub(item.entry.CreatedAt))
-	s.memCache.Remove(item.entry.Name)
+	// Unregister from inflight and enqueue any retry in the same lock
+	// hold: a delete landing between the two would otherwise miss the
+	// retry, which would then resurrect the deleted blob.
+	s.drain.mu.Lock()
+	if set := s.drain.inflight[item.entry.Name]; set != nil {
+		delete(set, item)
+		if len(set) == 0 {
+			delete(s.drain.inflight, item.entry.Name)
+		}
+	}
+	cancelled = item.cancelled
+	retry := false
+	if !cancelled && err != nil && item.retries < s.config.MemoryCache.DrainMaxRetries {
+		s.enqueueDrainItemLocked(&drainItem{
+			entry:   item.entry,
+			retries: item.retries + 1,
+			errs:    append(item.errs, err),
+		})
+		retry = true
+	}
+	s.drain.mu.Unlock()
+
+	if !cancelled && !retry {
+		if err != nil {
+			// Identity-checked: never evict a newer entry for this name.
+			s.memCache.RemoveIfCurrent(item.entry)
+			s.stats.Counter("drain_error").Inc(1)
+			log.With("name", item.entry.Name, "drain_errors", errors.Join(append(item.errs, err)...)).
+				Errorf("Failed to drain blob from mem cache to disk after %v retries", s.config.MemoryCache.DrainMaxRetries)
+		} else {
+			s.drain.histogram.RecordDuration(s.clk.Now().Sub(item.entry.CreatedAt))
+			s.memCache.RemoveIfCurrent(item.entry)
+		}
+	}
+	// Close done last: a DeleteCacheFile waiting on it may proceed to the
+	// disk delete as soon as it observes the close, so all writes and
+	// bookkeeping for this item must already be finished. A cancelled
+	// item deliberately does not remove the cache entry (DeleteCacheFile
+	// already popped it, and a newer entry may have taken its place),
+	// does not retry, and does not record drain_error.
+	close(item.done)
 }
 
 func (s *CAStore) writeDrainItemToDisk(entry *cache.MemoryEntry) error {
@@ -530,6 +622,68 @@ func (s *CAStore) ListCacheFiles() ([]string, error) {
 	}
 
 	return result, nil
+}
+
+// DeleteCacheFile overrides cacheStore.DeleteCacheFile to also remove the
+// blob from the in-memory cache and cancel any pending drain write for it.
+// Without this, force cleanup lists in-memory entries (ListCacheFiles is
+// memory-aware) but cannot delete a blob that only exists in memory.
+//
+// Ordering: the memory copy, queued writes, and in-flight writes are
+// claimed first, then the disk copy is deleted. If the disk delete fails
+// (for example base.ErrFilePersisted for a persisted blob), the error is
+// returned and the disk copy remains, but the memory copy is already gone;
+// the caller may retry the delete. A not-exist error from the disk delete
+// is swallowed only when this call actually removed a memory copy or
+// cancelled a pending write, so deleting a blob that exists nowhere still
+// returns not-exist and ErrFilePersisted is never swallowed.
+//
+// DeleteCacheFile blocks until any in-flight drain write for name has
+// finished, so when it returns nil the blob is gone from memory and disk
+// and no worker can write it back. That wait is bounded by the in-flight local disk
+// writes; no caller is a drain worker itself, so it cannot self-deadlock.
+func (s *CAStore) DeleteCacheFile(name string) error {
+	if s.memCache == nil || s.drain == nil {
+		return s.cacheStore.DeleteCacheFile(name)
+	}
+
+	// Serialize memory-aware deletes so concurrent deletes of the same
+	// blob linearize: exactly one observes the memory copy or pending
+	// writes, the others see a plain missing/persisted disk file.
+	s.drain.deleteMu.Lock()
+	defer s.drain.deleteMu.Unlock()
+
+	s.drain.mu.Lock()
+	removedQueued := 0
+	for elem := s.drain.queue.Front(); elem != nil; {
+		next := elem.Next()
+		if item, ok := elem.Value.(*drainItem); ok && item.entry.Name == name {
+			s.drain.queue.Remove(elem)
+			removedQueued++
+			if item.done != nil {
+				close(item.done)
+			}
+		}
+		elem = next
+	}
+	var inflightDone []chan struct{}
+	for item := range s.drain.inflight[name] {
+		item.cancelled = true
+		inflightDone = append(inflightDone, item.done)
+	}
+	// Same lock order as addToMemoryCache: drain.mu before the cache lock.
+	inMem := s.memCache.Pop(name)
+	s.drain.mu.Unlock()
+
+	for _, done := range inflightDone {
+		<-done
+	}
+
+	err := s.cacheStore.DeleteCacheFile(name)
+	if err != nil && os.IsNotExist(err) && (inMem || removedQueued > 0 || len(inflightDone) > 0) {
+		return nil
+	}
+	return err
 }
 
 var _ os.FileInfo = &memoryFileInfo{}

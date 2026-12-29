@@ -521,3 +521,30 @@ func TestBlobMemoryCache_Remove_NoUnderFlow(t *testing.T) {
 	assert.Equal(t, 0, cache.NumEntries())
 	assert.Equal(t, uint64(0), cache.TotalBytes())
 }
+
+func TestBlobMemoryCache_Pop(t *testing.T) {
+	c := NewBlobMemoryCache(BlobMemoryCacheConfig{MaxSize: 1000}, tally.NoopScope)
+	require.True(t, c.TryReserve(100))
+	require.True(t, c.Add(&MemoryEntry{Name: "blob1", Data: make([]byte, 100), CreatedAt: time.Now()}))
+
+	require.True(t, c.Pop("blob1"))
+	require.False(t, c.Pop("blob1"), "second Pop must report absence")
+	require.False(t, c.Pop("missing"))
+	assert.Equal(t, 0, c.NumEntries())
+	assert.Equal(t, uint64(0), c.TotalBytes())
+}
+
+func TestBlobMemoryCache_RemoveIfCurrent(t *testing.T) {
+	c := NewBlobMemoryCache(BlobMemoryCacheConfig{MaxSize: 1000}, tally.NoopScope)
+	old := &MemoryEntry{Name: "blob1", Data: []byte("old"), CreatedAt: time.Now()}
+	require.True(t, c.Add(old))
+	require.True(t, c.Pop("blob1"))
+
+	newer := &MemoryEntry{Name: "blob1", Data: []byte("new"), CreatedAt: time.Now()}
+	require.True(t, c.Add(newer))
+
+	require.False(t, c.RemoveIfCurrent(old), "stale entry must not evict the newer one")
+	assert.Same(t, newer, c.Get("blob1"))
+	require.True(t, c.RemoveIfCurrent(newer))
+	assert.Equal(t, 0, c.NumEntries())
+}

@@ -110,14 +110,45 @@ func (c *BlobMemoryCache) Remove(name string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	c.removeLocked(name)
+}
+
+// Pop atomically removes the entry for name and reports whether it was
+// present. Unlike Get followed by Remove, concurrent callers cannot both
+// observe the entry, and Pop does not record get_hit/get_miss metrics.
+func (c *BlobMemoryCache) Pop(name string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.removeLocked(name)
+}
+
+// RemoveIfCurrent removes entry only if it is still the cached entry for its
+// name. It reports whether it removed anything. This prevents a worker
+// finishing work for an old entry from evicting a newer entry that was added
+// for the same name in the meantime.
+func (c *BlobMemoryCache) RemoveIfCurrent(entry *MemoryEntry) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.entries[entry.Name] != entry {
+		return false
+	}
+	return c.removeLocked(entry.Name)
+}
+
+// removeLocked removes the entry for name, reporting whether it was present.
+// Callers must hold c.mu.
+func (c *BlobMemoryCache) removeLocked(name string) bool {
 	entry, exists := c.entries[name]
 	if !exists {
-		return // No-op
+		return false
 	}
 
 	delete(c.entries, name)
 	c.decrementTotalSize(entry.Size(), name)
 	c.stats.Gauge("total_size_bytes").Update(float64(c.totalSize))
+	return true
 }
 
 func (c *BlobMemoryCache) decrementTotalSize(size uint64, name string) {

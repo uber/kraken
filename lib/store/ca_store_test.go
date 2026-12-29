@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/uber-go/tally"
 	"github.com/uber/kraken/core"
+	"github.com/uber/kraken/lib/store/base"
 	"github.com/uber/kraken/lib/store/metadata"
 	"github.com/uber/kraken/utils/cache"
 	"github.com/uber/kraken/utils/closers"
@@ -1506,5 +1507,321 @@ func BenchmarkGetCacheFileMetadata_MemoryCache(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// newDeleteTestStore builds a CAStore on a mock clock that is never
+// advanced, so drain workers never tick and tests drive drainNext manually.
+func newDeleteTestStore(t *testing.T, memoryCacheEnabled bool) *CAStore {
+	t.Helper()
+
+	config, cleanup := CAStoreConfigFixture()
+	t.Cleanup(cleanup)
+	if memoryCacheEnabled {
+		config.MemoryCache = MemoryCacheConfig{
+			Enabled: true,
+			MaxSize: 1024 * 1024,
+			TTL:     time.Hour,
+		}
+	}
+	s, err := newCAStore(config, tally.NoopScope, clock.NewMock())
+	require.NoError(t, err)
+	t.Cleanup(s.Close)
+	return s
+}
+
+func writeBlobToMemory(t *testing.T, s *CAStore, data string) string {
+	t.Helper()
+
+	digest, err := core.NewDigester().FromBytes([]byte(data))
+	require.NoError(t, err)
+	name := digest.Hex()
+	require.NoError(t, s.WriteBlobToCacheWithMetaInfo(name, uint64(len(data)),
+		func(w FileReadWriter) error {
+			_, err := w.Write([]byte(data))
+			return err
+		}, 256*1024))
+	require.True(t, s.CheckInMemCache(name))
+	return name
+}
+
+func requireBlobAbsent(t *testing.T, s *CAStore, name string) {
+	t.Helper()
+
+	if s.memCache != nil {
+		require.False(t, s.CheckInMemCache(name), "blob should not be in memory cache")
+	}
+	_, err := s.GetCacheFileStat(name)
+	require.True(t, os.IsNotExist(err), "expected not-exist stat, got %v", err)
+	files, err := s.ListCacheFiles()
+	require.NoError(t, err)
+	require.NotContains(t, files, name)
+}
+
+func requireBlobContent(t *testing.T, s *CAStore, name, data string) {
+	t.Helper()
+
+	r, err := s.GetCacheFileReader(name)
+	require.NoError(t, err)
+	defer closers.Close(r)
+	b, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.Equal(t, data, string(b))
+}
+
+func TestCAStore_DeleteCacheFile(t *testing.T) {
+	tests := []struct {
+		name               string
+		memoryCacheEnabled bool
+		run                func(t *testing.T, s *CAStore)
+	}{
+		{
+			name:               "memory-only entry",
+			memoryCacheEnabled: true,
+			run: func(t *testing.T, s *CAStore) {
+				name := writeBlobToMemory(t, s, "memory only")
+				require.NoError(t, s.DeleteCacheFile(name))
+				requireBlobAbsent(t, s, name)
+				// The queued drain write must not resurrect the blob.
+				s.drainNext()
+				requireBlobAbsent(t, s, name)
+			},
+		},
+		{
+			name:               "deleting one blob does not cancel another",
+			memoryCacheEnabled: true,
+			run: func(t *testing.T, s *CAStore) {
+				a := writeBlobToMemory(t, s, "blob a")
+				b := writeBlobToMemory(t, s, "blob b")
+				require.NoError(t, s.DeleteCacheFile(a))
+				requireBlobAbsent(t, s, a)
+				// B's pending write still drains to disk.
+				s.drainNext()
+				require.False(t, s.CheckInMemCache(b))
+				requireBlobContent(t, s, b, "blob b")
+			},
+		},
+		{
+			name:               "two queued items for one name",
+			memoryCacheEnabled: true,
+			run: func(t *testing.T, s *CAStore) {
+				name := writeBlobToMemory(t, s, "queued twice")
+				s.addItemForDiskSync(&drainItem{entry: s.memCache.Get(name)})
+				require.NoError(t, s.DeleteCacheFile(name))
+				s.drain.mu.Lock()
+				queueLen := s.drain.queue.Len()
+				s.drain.mu.Unlock()
+				require.Equal(t, 0, queueLen)
+				s.drainNext()
+				requireBlobAbsent(t, s, name)
+			},
+		},
+		{
+			name:               "in-flight drain item is cancelled and awaited",
+			memoryCacheEnabled: true,
+			run: func(t *testing.T, s *CAStore) {
+				name := writeBlobToMemory(t, s, "in flight")
+				item := s.dequeueNextDrainItem()
+				require.NotNil(t, item)
+
+				deleteErr := make(chan error, 1)
+				go func() { deleteErr <- s.DeleteCacheFile(name) }()
+				// Wait until the delete has claimed the memory copy;
+				// the in-flight item is marked cancelled in the same
+				// lock hold, before the pop.
+				require.Eventually(t, func() bool {
+					return s.memCache.Get(name) == nil
+				}, 5*time.Second, time.Millisecond)
+				// The delete must not return while the worker could
+				// still write the blob back.
+				select {
+				case err := <-deleteErr:
+					t.Fatalf("DeleteCacheFile returned %v before in-flight drain finished", err)
+				case <-time.After(50 * time.Millisecond):
+				}
+				s.drainItem(item)
+				require.NoError(t, <-deleteErr)
+				requireBlobAbsent(t, s, name)
+				s.drainNext()
+				requireBlobAbsent(t, s, name)
+			},
+		},
+		{
+			name:               "cancelled worker does not evict newer entry",
+			memoryCacheEnabled: true,
+			run: func(t *testing.T, s *CAStore) {
+				name := writeBlobToMemory(t, s, "recreated")
+				item := s.dequeueNextDrainItem()
+				require.NotNil(t, item)
+
+				deleteErr := make(chan error, 1)
+				go func() { deleteErr <- s.DeleteCacheFile(name) }()
+				require.Eventually(t, func() bool {
+					return s.memCache.Get(name) == nil
+				}, 5*time.Second, time.Millisecond)
+
+				// Re-create the same blob while the old delete waits.
+				writeBlobToMemory(t, s, "recreated")
+				s.drainItem(item)
+				require.NoError(t, <-deleteErr)
+				require.True(t, s.CheckInMemCache(name),
+					"newer entry must survive the old worker finishing")
+				s.drainNext()
+				requireBlobContent(t, s, name, "recreated")
+			},
+		},
+		{
+			name:               "disk-only entry",
+			memoryCacheEnabled: true,
+			run: func(t *testing.T, s *CAStore) {
+				data := "disk only"
+				digest, err := core.NewDigester().FromBytes([]byte(data))
+				require.NoError(t, err)
+				name := digest.Hex()
+				require.NoError(t, s.CreateCacheFile(name, strings.NewReader(data)))
+				require.NoError(t, s.DeleteCacheFile(name))
+				requireBlobAbsent(t, s, name)
+			},
+		},
+		{
+			name:               "memory and disk entry",
+			memoryCacheEnabled: true,
+			run: func(t *testing.T, s *CAStore) {
+				data := "memory and disk"
+				digest, err := core.NewDigester().FromBytes([]byte(data))
+				require.NoError(t, err)
+				name := digest.Hex()
+				require.NoError(t, s.CreateCacheFile(name, strings.NewReader(data)))
+				writeBlobToMemory(t, s, data)
+				require.NoError(t, s.DeleteCacheFile(name))
+				requireBlobAbsent(t, s, name)
+				s.drainNext()
+				requireBlobAbsent(t, s, name)
+			},
+		},
+		{
+			name:               "persisted and in-memory entry",
+			memoryCacheEnabled: true,
+			run: func(t *testing.T, s *CAStore) {
+				data := "persisted"
+				digest, err := core.NewDigester().FromBytes([]byte(data))
+				require.NoError(t, err)
+				name := digest.Hex()
+				require.NoError(t, s.CreateCacheFile(name, strings.NewReader(data)))
+				_, err = s.SetCacheFileMetadata(name, metadata.NewPersist(true))
+				require.NoError(t, err)
+				writeBlobToMemory(t, s, data)
+
+				// The memory copy is dropped before the disk delete,
+				// so the persisted disk copy remains and the caller
+				// sees ErrFilePersisted.
+				require.ErrorIs(t, s.DeleteCacheFile(name), base.ErrFilePersisted)
+				require.False(t, s.CheckInMemCache(name))
+				requireBlobContent(t, s, name, data)
+				s.drainNext()
+				requireBlobContent(t, s, name, data)
+			},
+		},
+		{
+			name:               "missing entry",
+			memoryCacheEnabled: true,
+			run: func(t *testing.T, s *CAStore) {
+				err := s.DeleteCacheFile(core.DigestFixture().Hex())
+				require.True(t, os.IsNotExist(err), "expected not-exist, got %v", err)
+			},
+		},
+		{
+			name:               "memory cache disabled",
+			memoryCacheEnabled: false,
+			run: func(t *testing.T, s *CAStore) {
+				data := "no memory cache"
+				digest, err := core.NewDigester().FromBytes([]byte(data))
+				require.NoError(t, err)
+				name := digest.Hex()
+				require.NoError(t, s.CreateCacheFile(name, strings.NewReader(data)))
+				require.NoError(t, s.DeleteCacheFile(name))
+				requireBlobAbsent(t, s, name)
+				err = s.DeleteCacheFile(name)
+				require.True(t, os.IsNotExist(err), "expected not-exist, got %v", err)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newDeleteTestStore(t, tt.memoryCacheEnabled)
+			tt.run(t, s)
+		})
+	}
+}
+
+func TestCAStore_DeleteCacheFile_ConcurrentDoubleDelete(t *testing.T) {
+	s := newDeleteTestStore(t, true)
+	name := writeBlobToMemory(t, s, "delete me twice")
+
+	errs := make([]error, 2)
+	var wg sync.WaitGroup
+	for i := range errs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = s.DeleteCacheFile(name)
+		}()
+	}
+	wg.Wait()
+
+	nilCount := 0
+	for _, err := range errs {
+		if err == nil {
+			nilCount++
+		} else {
+			require.True(t, os.IsNotExist(err), "expected not-exist, got %v", err)
+		}
+	}
+	require.Equal(t, 1, nilCount, "exactly one concurrent delete should succeed")
+	s.drainNext()
+	requireBlobAbsent(t, s, name)
+}
+
+// TestCAStore_DeleteCacheFile_ConcurrentAddAndDelete races the real enqueue
+// path (WriteBlobToCacheWithMetaInfo, whose cache add and drain enqueue are
+// atomic under drain.mu) against DeleteCacheFile. Either the add linearizes
+// first and the delete removes the blob for good, or the delete linearizes
+// first, reports not-exist, and the added blob remains.
+func TestCAStore_DeleteCacheFile_ConcurrentAddAndDelete(t *testing.T) {
+	s := newDeleteTestStore(t, true)
+
+	for i := 0; i < 20; i++ {
+		data := fmt.Sprintf("concurrent add delete %d", i)
+		digest, err := core.NewDigester().FromBytes([]byte(data))
+		require.NoError(t, err)
+		name := digest.Hex()
+
+		var wg sync.WaitGroup
+		var addErr, deleteErr error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			addErr = s.WriteBlobToCacheWithMetaInfo(name, uint64(len(data)),
+				func(w FileReadWriter) error {
+					_, err := w.Write([]byte(data))
+					return err
+				}, 256*1024)
+		}()
+		go func() {
+			defer wg.Done()
+			deleteErr = s.DeleteCacheFile(name)
+		}()
+		wg.Wait()
+		require.NoError(t, addErr)
+
+		if deleteErr == nil {
+			s.drainNext()
+			requireBlobAbsent(t, s, name)
+		} else {
+			require.True(t, os.IsNotExist(deleteErr), "expected not-exist, got %v", deleteErr)
+			require.True(t, s.CheckInMemCache(name))
+			require.NoError(t, s.DeleteCacheFile(name))
+		}
 	}
 }
