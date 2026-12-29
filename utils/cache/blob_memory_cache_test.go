@@ -16,6 +16,7 @@ package cache
 
 import (
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -101,13 +102,7 @@ func TestBlobMemoryCache_Add(t *testing.T) {
 
 				var added bool
 				if reserved {
-					// Add the entry
-					added = cache.Add(entry)
-
-					if !added {
-						// Entry already existed, release the reservation
-						cache.ReleaseReservation(entry.Size())
-					}
+					added = cache.AddWithReservation(entry, entry.Size())
 				} else {
 					// Reservation failed, cannot add
 					added = false
@@ -120,6 +115,20 @@ func TestBlobMemoryCache_Add(t *testing.T) {
 			assert.Equal(t, tt.expectedBytes, cache.TotalBytes())
 		})
 	}
+}
+
+func TestBlobMemoryCache_Add_UnreservedAccounting(t *testing.T) {
+	cache := NewBlobMemoryCache(
+		BlobMemoryCacheConfig{MaxSize: 100},
+		tally.NoopScope,
+	)
+
+	require.True(t, cache.Add(&MemoryEntry{Name: "blob1", Data: make([]byte, 60)}))
+	assert.Equal(t, uint64(60), cache.TotalBytes())
+	assert.False(t, cache.Add(&MemoryEntry{Name: "blob2", Data: make([]byte, 50)}))
+	assert.False(t, cache.Add(nil))
+	assert.Equal(t, 1, cache.NumEntries())
+	assert.Equal(t, uint64(60), cache.TotalBytes())
 }
 
 func TestBlobMemoryCache_Add_MultipleBlobs(t *testing.T) {
@@ -139,7 +148,7 @@ func TestBlobMemoryCache_Add_MultipleBlobs(t *testing.T) {
 		reserved := cache.TryReserve(entry.Size())
 		require.True(t, reserved)
 
-		cache.Add(entry)
+		require.True(t, cache.AddWithReservation(entry, entry.Size()))
 	}
 
 	assert.Equal(t, uint64(1500), cache.TotalBytes())
@@ -197,7 +206,7 @@ func TestBlobMemoryCache_Get(t *testing.T) {
 			if tt.setupEntry != nil {
 				reserved := cache.TryReserve(tt.setupEntry.Size())
 				require.True(t, reserved)
-				cache.Add(tt.setupEntry)
+				require.True(t, cache.AddWithReservation(tt.setupEntry, tt.setupEntry.Size()))
 			}
 
 			result := cache.Get(tt.lookupKey)
@@ -230,7 +239,7 @@ func TestBlobMemoryCache_Get_WithMetaInfo(t *testing.T) {
 
 	reserved := cache.TryReserve(entry.Size())
 	require.True(t, reserved)
-	cache.Add(entry)
+	require.True(t, cache.AddWithReservation(entry, entry.Size()))
 
 	result := cache.Get(digest.Hex())
 
@@ -279,7 +288,7 @@ func TestBlobMemoryCache_Remove(t *testing.T) {
 			if tt.setupEntry != nil {
 				reserved := cache.TryReserve(tt.setupEntry.Size())
 				require.True(t, reserved)
-				cache.Add(tt.setupEntry)
+				require.True(t, cache.AddWithReservation(tt.setupEntry, tt.setupEntry.Size()))
 			}
 
 			cache.Remove(tt.removeKey)
@@ -308,7 +317,7 @@ func TestBlobMemoryCache_Remove_AllowsReAdd(t *testing.T) {
 	}
 	reserved := cache.TryReserve(entry1.Size())
 	require.True(t, reserved)
-	cache.Add(entry1)
+	require.True(t, cache.AddWithReservation(entry1, entry1.Size()))
 
 	// Try to add another blob - should fail due to capacity
 	entry2 := &MemoryEntry{
@@ -325,7 +334,7 @@ func TestBlobMemoryCache_Remove_AllowsReAdd(t *testing.T) {
 	// Now second blob should fit
 	reserved = cache.TryReserve(entry2.Size())
 	require.True(t, reserved)
-	cache.Add(entry2)
+	require.True(t, cache.AddWithReservation(entry2, entry2.Size()))
 	assert.Equal(t, uint64(500), cache.TotalBytes())
 }
 
@@ -352,7 +361,7 @@ func TestBlobMemoryCache_ConcurrentAdd(t *testing.T) {
 				}
 				reserved := cache.TryReserve(entry.Size())
 				if reserved {
-					cache.Add(entry)
+					cache.AddWithReservation(entry, entry.Size())
 				}
 			}
 		}(i)
@@ -380,7 +389,7 @@ func TestBlobMemoryCache_ConcurrentReadWrite(t *testing.T) {
 		}
 		reserved := cache.TryReserve(entry.Size())
 		require.True(t, reserved)
-		cache.Add(entry)
+		require.True(t, cache.AddWithReservation(entry, entry.Size()))
 	}
 
 	var wg sync.WaitGroup
@@ -408,7 +417,7 @@ func TestBlobMemoryCache_ConcurrentReadWrite(t *testing.T) {
 			}
 			reserved := cache.TryReserve(entry.Size())
 			if reserved {
-				cache.Add(entry)
+				cache.AddWithReservation(entry, entry.Size())
 			}
 		}(i)
 	}
@@ -441,7 +450,7 @@ func TestBlobMemoryCache_SizeAndTotalBytes(t *testing.T) {
 	for _, entry := range entries {
 		reserved := cache.TryReserve(entry.Size())
 		require.True(t, reserved)
-		cache.Add(entry)
+		require.True(t, cache.AddWithReservation(entry, entry.Size()))
 	}
 
 	assert.Equal(t, 3, cache.NumEntries())
@@ -507,7 +516,7 @@ func TestBlobMemoryCache_Remove_NoUnderFlow(t *testing.T) {
 		tally.NoopScope,
 	)
 
-	reserved := cache.TryReserve(100)
+	reserved := cache.TryReserve(500)
 	require.True(t, reserved)
 	entry := &MemoryEntry{
 		Name:      "blob1",
@@ -515,9 +524,269 @@ func TestBlobMemoryCache_Remove_NoUnderFlow(t *testing.T) {
 		CreatedAt: time.Now(),
 	}
 
-	cache.Add(entry)
+	require.True(t, cache.AddWithReservation(entry, 500))
+	require.True(t, cache.TryReserve(100))
 	cache.Remove("blob1")
 
 	assert.Equal(t, 0, cache.NumEntries())
+	assert.Equal(t, uint64(100), cache.TotalBytes())
+	cache.ReleaseReservation(100)
+	assert.Equal(t, uint64(0), cache.TotalBytes())
+}
+
+func TestBlobMemoryCache_AddWithReservation_Accounting(t *testing.T) {
+	type setupEntry struct {
+		name string
+		size uint64
+	}
+	tests := []struct {
+		name             string
+		maxSize          uint64
+		setup            []setupEntry
+		reservedSize     uint64
+		actualSize       uint64
+		nilEntry         bool
+		extraReservation uint64
+		removeNames      []string
+		wantAdded        bool
+		wantEntries      int
+		wantTotal        uint64
+		wantAfterRemove  uint64
+		wantFinalTotal   uint64
+	}{
+		{
+			name:            "actual equals reservation",
+			maxSize:         100,
+			reservedSize:    40,
+			actualSize:      40,
+			removeNames:     []string{"blob"},
+			wantAdded:       true,
+			wantEntries:     1,
+			wantTotal:       40,
+			wantAfterRemove: 0,
+			wantFinalTotal:  0,
+		},
+		{
+			name:            "actual exceeds reservation and fits",
+			maxSize:         100,
+			reservedSize:    40,
+			actualSize:      60,
+			removeNames:     []string{"blob"},
+			wantAdded:       true,
+			wantEntries:     1,
+			wantTotal:       60,
+			wantAfterRemove: 0,
+			wantFinalTotal:  0,
+		},
+		{
+			name:           "actual exceeds max size",
+			maxSize:        100,
+			reservedSize:   80,
+			actualSize:     120,
+			removeNames:    []string{"blob"},
+			wantAdded:      false,
+			wantEntries:    0,
+			wantTotal:      0,
+			wantFinalTotal: 0,
+		},
+		{
+			name:            "actual is below reservation",
+			maxSize:         100,
+			reservedSize:    60,
+			actualSize:      40,
+			removeNames:     []string{"blob"},
+			wantAdded:       true,
+			wantEntries:     1,
+			wantTotal:       40,
+			wantAfterRemove: 0,
+			wantFinalTotal:  0,
+		},
+		{
+			name:    "duplicate consumes attempted reservation",
+			maxSize: 100,
+			setup: []setupEntry{
+				{name: "blob", size: 20},
+			},
+			reservedSize:    10,
+			actualSize:      10,
+			removeNames:     []string{"blob"},
+			wantAdded:       false,
+			wantEntries:     1,
+			wantTotal:       20,
+			wantAfterRemove: 0,
+			wantFinalTotal:  0,
+		},
+		{
+			name:             "remove preserves another reservation",
+			maxSize:          100,
+			reservedSize:     40,
+			actualSize:       40,
+			extraReservation: 20,
+			removeNames:      []string{"blob"},
+			wantAdded:        true,
+			wantEntries:      1,
+			wantTotal:        60,
+			wantAfterRemove:  20,
+			wantFinalTotal:   0,
+		},
+		{
+			name:    "remove batch preserves another reservation",
+			maxSize: 100,
+			setup: []setupEntry{
+				{name: "other", size: 20},
+			},
+			reservedSize:     30,
+			actualSize:       30,
+			extraReservation: 25,
+			removeNames:      []string{"other", "blob"},
+			wantAdded:        true,
+			wantEntries:      2,
+			wantTotal:        75,
+			wantAfterRemove:  25,
+			wantFinalTotal:   0,
+		},
+		{
+			name:           "nil entry consumes reservation",
+			maxSize:        100,
+			reservedSize:   10,
+			nilEntry:       true,
+			wantAdded:      false,
+			wantEntries:    0,
+			wantTotal:      0,
+			wantFinalTotal: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cache := NewBlobMemoryCache(
+				BlobMemoryCacheConfig{MaxSize: tt.maxSize},
+				tally.NoopScope,
+			)
+
+			for _, entry := range tt.setup {
+				require.True(t, cache.TryReserve(entry.size))
+				require.True(t, cache.AddWithReservation(&MemoryEntry{
+					Name: entry.name,
+					Data: make([]byte, entry.size),
+				}, entry.size))
+			}
+
+			require.True(t, cache.TryReserve(tt.reservedSize))
+			var entry *MemoryEntry
+			if !tt.nilEntry {
+				entry = &MemoryEntry{Name: "blob", Data: make([]byte, tt.actualSize)}
+			}
+			assert.Equal(t, tt.wantAdded, cache.AddWithReservation(entry, tt.reservedSize))
+			if tt.extraReservation > 0 {
+				require.True(t, cache.TryReserve(tt.extraReservation))
+			}
+
+			assert.Equal(t, tt.wantEntries, cache.NumEntries())
+			assert.Equal(t, tt.wantTotal, cache.TotalBytes())
+			if len(tt.removeNames) > 0 {
+				cache.RemoveBatch(tt.removeNames)
+				assert.Equal(t, tt.wantAfterRemove, cache.TotalBytes())
+			}
+			if tt.extraReservation > 0 {
+				cache.ReleaseReservation(tt.extraReservation)
+			}
+			assert.Equal(t, tt.wantFinalTotal, cache.TotalBytes())
+		})
+	}
+}
+
+func TestBlobMemoryCache_ReleaseReservation_InvalidSize(t *testing.T) {
+	cache := NewBlobMemoryCache(
+		BlobMemoryCacheConfig{MaxSize: 100},
+		tally.NoopScope,
+	)
+
+	require.True(t, cache.TryReserve(50))
+	cache.ReleaseReservation(100)
+	assert.Equal(t, uint64(50), cache.TotalBytes())
+
+	entry := &MemoryEntry{Name: "still-reserved", Data: make([]byte, 40)}
+	require.True(t, cache.AddWithReservation(entry, 50))
+	assert.Equal(t, uint64(40), cache.TotalBytes())
+}
+
+func TestBlobMemoryCache_TryReserve_MaxUint64(t *testing.T) {
+	cache := NewBlobMemoryCache(
+		BlobMemoryCacheConfig{MaxSize: math.MaxUint64},
+		tally.NoopScope,
+	)
+
+	require.True(t, cache.TryReserve(math.MaxUint64))
+	assert.False(t, cache.TryReserve(1))
+	assert.Equal(t, uint64(math.MaxUint64), cache.TotalBytes())
+	cache.ReleaseReservation(math.MaxUint64)
+	assert.Equal(t, uint64(0), cache.TotalBytes())
+}
+
+func TestBlobMemoryCache_TotalSizeGauge(t *testing.T) {
+	scope := tally.NewTestScope("test", nil)
+	cache := NewBlobMemoryCache(
+		BlobMemoryCacheConfig{MaxSize: 100},
+		scope,
+	)
+	assertGauge := func(expected float64) {
+		gauge, ok := scope.Snapshot().Gauges()["test.blob_memory_cache.total_size_bytes+"]
+		require.True(t, ok)
+		assert.Equal(t, expected, gauge.Value())
+	}
+
+	require.True(t, cache.TryReserve(10))
+	assertGauge(10)
+
+	entry := &MemoryEntry{Name: "reserved", Data: make([]byte, 5)}
+	require.True(t, cache.AddWithReservation(entry, 10))
+	assertGauge(5)
+
+	require.True(t, cache.TryReserve(5))
+	assertGauge(10)
+	cache.Remove(entry.Name)
+	assertGauge(5)
+	cache.ReleaseReservation(5)
+	assertGauge(0)
+
+	entry = &MemoryEntry{Name: "direct", Data: make([]byte, 5)}
+	require.True(t, cache.Add(entry))
+	assertGauge(5)
+	cache.RemoveBatch([]string{entry.Name})
+	assertGauge(0)
+}
+
+func TestBlobMemoryCache_ConcurrentSameDigestReservations(t *testing.T) {
+	cache := NewBlobMemoryCache(
+		BlobMemoryCacheConfig{MaxSize: 100},
+		tally.NoopScope,
+	)
+
+	require.True(t, cache.TryReserve(20))
+	require.True(t, cache.TryReserve(30))
+
+	start := make(chan struct{})
+	ready := make(chan struct{}, 2)
+	results := make(chan bool, 2)
+	for _, reservedSize := range []uint64{20, 30} {
+		go func(reservedSize uint64) {
+			ready <- struct{}{}
+			<-start
+			results <- cache.AddWithReservation(&MemoryEntry{
+				Name: "same-digest",
+				Data: make([]byte, 40),
+			}, reservedSize)
+		}(reservedSize)
+	}
+
+	<-ready
+	<-ready
+	close(start)
+	first, second := <-results, <-results
+	assert.NotEqual(t, first, second)
+	assert.Equal(t, uint64(40), cache.TotalBytes())
+	assert.Equal(t, 1, cache.NumEntries())
+	cache.Remove("same-digest")
 	assert.Equal(t, uint64(0), cache.TotalBytes())
 }

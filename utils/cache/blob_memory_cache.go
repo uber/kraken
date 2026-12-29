@@ -48,9 +48,10 @@ type BlobMemoryCache struct {
 	stats  tally.Scope
 
 	// Storage
-	mu        sync.RWMutex
-	entries   map[string]*MemoryEntry
-	totalSize uint64 // Includes both actual entries and reserved space
+	mu           sync.RWMutex
+	entries      map[string]*MemoryEntry
+	entriesSize  uint64
+	reservedSize uint64
 }
 
 // NewBlobMemoryCache creates a new BlobMemoryCache with the specified configuration.
@@ -65,25 +66,57 @@ func NewBlobMemoryCache(
 	}
 }
 
-// Add attempts to add an entry to the memory cache.
-// NOTE: TryReserve must have succeeded, else unexpected behavior will happen
-// This operation uses a write lock for exclusive access.
+// Add attempts to add an unreserved entry to the memory cache.
 func (c *BlobMemoryCache) Add(entry *MemoryEntry) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if !c.addLocked(entry) {
+		return false
+	}
+	if entry.Size() > 0 {
+		c.updateTotalSizeGaugeLocked()
+	}
+	return true
+}
+
+func (c *BlobMemoryCache) addLocked(entry *MemoryEntry) bool {
+	if entry == nil {
+		return false
+	}
 	if _, exists := c.entries[entry.Name]; exists {
 		log.Errorf("invariant violation: blob already in mem cache - caller should be deduplicating requests")
-		// already exists, return
-		// the caller should call release reservation if this happens else
-		// there can be cases of over reservation
+		return false
+	}
+
+	size := entry.Size()
+	maxSize := c.config.MaxSize
+	current := c.entriesSize + c.reservedSize
+	if size > maxSize || current > maxSize-size {
 		return false
 	}
 
 	c.entries[entry.Name] = entry
+	c.entriesSize += size
 	c.stats.Counter("entries_added").Inc(1)
-	c.stats.Gauge("total_size_bytes").Update(float64(c.totalSize))
 	return true
+}
+
+// AddWithReservation atomically replaces reserved space with an entry's actual size.
+func (c *BlobMemoryCache) AddWithReservation(entry *MemoryEntry, reservedSize uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	reservedBefore := c.reservedSize
+	if !c.decrementReservedSize(reservedSize) {
+		return false
+	}
+
+	added := c.addLocked(entry)
+	if c.reservedSize != reservedBefore || added {
+		c.updateTotalSizeGaugeLocked()
+	}
+	return added
 }
 
 // Get retrieves an entry from the memory cache.
@@ -116,18 +149,35 @@ func (c *BlobMemoryCache) Remove(name string) {
 	}
 
 	delete(c.entries, name)
-	c.decrementTotalSize(entry.Size(), name)
-	c.stats.Gauge("total_size_bytes").Update(float64(c.totalSize))
+	entriesBefore := c.entriesSize
+	c.decrementEntriesSize(entry.Size(), name)
+	if c.entriesSize != entriesBefore {
+		c.updateTotalSizeGaugeLocked()
+	}
 }
 
-func (c *BlobMemoryCache) decrementTotalSize(size uint64, name string) {
-	if size > c.totalSize {
+func (c *BlobMemoryCache) decrementEntriesSize(size uint64, name string) {
+	if size > c.entriesSize {
 		log.With("entry", name, "entry_size", size,
-			"totalSize", c.totalSize).Debug("totalSize underflow detected")
-		c.totalSize = 0
+			"entriesSize", c.entriesSize).Debug("entriesSize underflow detected")
+		c.entriesSize = 0
 		return
 	}
-	c.totalSize -= size
+	c.entriesSize -= size
+}
+
+func (c *BlobMemoryCache) decrementReservedSize(size uint64) bool {
+	if size > c.reservedSize {
+		log.With("size", size,
+			"reservedSize", c.reservedSize).Error("unexpected behavior while releasing reservation")
+		return false
+	}
+	c.reservedSize -= size
+	return true
+}
+
+func (c *BlobMemoryCache) updateTotalSizeGaugeLocked() {
+	c.stats.Gauge("total_size_bytes").Update(float64(c.entriesSize + c.reservedSize))
 }
 
 // NumEntries returns the current number of entries in the cache.
@@ -141,21 +191,26 @@ func (c *BlobMemoryCache) NumEntries() int {
 func (c *BlobMemoryCache) TotalBytes() uint64 {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.totalSize
+	return c.entriesSize + c.reservedSize
 }
 
 // TryReserve attempts to reserve space for buffering before adding to cache.
 // Returns true if space was reserved, false if insufficient space.
-// Reservation is tracked in totalSize to prevent OOM conditions.
+// Reservation is tracked to prevent OOM conditions.
 func (c *BlobMemoryCache) TryReserve(size uint64) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.totalSize+size > c.config.MaxSize {
+	maxSize := c.config.MaxSize
+	current := c.entriesSize + c.reservedSize
+	if size > maxSize || current > maxSize-size {
 		c.stats.Counter("reserve_failure").Inc(1)
 		return false
 	}
-	c.totalSize += size // Reservation counts as part of totalSize
+	c.reservedSize += size
+	if size > 0 {
+		c.updateTotalSizeGaugeLocked()
+	}
 	return true
 }
 
@@ -165,13 +220,10 @@ func (c *BlobMemoryCache) ReleaseReservation(size uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if size > c.totalSize {
-		// This shouldn't happen
-		log.With("size", size,
-			"totalSize", c.totalSize).Error("unexpected behavior while releasing reservation")
-		return
+	reservedBefore := c.reservedSize
+	if c.decrementReservedSize(size) && c.reservedSize != reservedBefore {
+		c.updateTotalSizeGaugeLocked()
 	}
-	c.totalSize -= size
 }
 
 // GetExpiredEntries returns names of entries older than TTL.
@@ -197,15 +249,18 @@ func (c *BlobMemoryCache) RemoveBatch(names []string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	entriesBefore := c.entriesSize
 	for _, name := range names {
 		entry, exists := c.entries[name]
 		if !exists {
 			continue
 		}
 		delete(c.entries, name)
-		c.decrementTotalSize(entry.Size(), name)
+		c.decrementEntriesSize(entry.Size(), name)
 	}
-	c.stats.Gauge("total_size_bytes").Update(float64(c.totalSize))
+	if c.entriesSize != entriesBefore {
+		c.updateTotalSizeGaugeLocked()
+	}
 }
 
 // ListNames returns all entry names in the cache.

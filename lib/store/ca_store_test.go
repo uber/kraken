@@ -543,6 +543,7 @@ func TestCAStore_TTLCleanup(t *testing.T) {
 			}
 			added := s.memCache.Add(entry)
 			require.True(t, added)
+			require.Equal(t, uint64(len(entry.Data)), s.memCache.TotalBytes())
 
 			s.cleanupMemoryCacheExpiredEntries()
 
@@ -670,6 +671,51 @@ func TestCAStore_WriteBlobToCacheWithMetaInfo_Success(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCAStore_WriteBlobToCacheWithMetaInfo_CacheCapacityRejected(t *testing.T) {
+	config, cleanup := CAStoreConfigFixture()
+	defer cleanup()
+
+	config.MemoryCache = MemoryCacheConfig{
+		Enabled: true,
+		MaxSize: 100,
+		TTL:     time.Hour,
+	}
+
+	s, err := newCAStore(config, tally.NoopScope, clock.NewMock())
+	require.NoError(t, err)
+	defer s.Close()
+
+	testData := make([]byte, 128)
+	for i := range testData {
+		testData[i] = byte(i)
+	}
+	digest, err := core.NewDigester().FromBytes(testData)
+	require.NoError(t, err)
+
+	writeCalls := 0
+	err = s.WriteBlobToCacheWithMetaInfo(digest.Hex(), 80, func(w FileReadWriter) error {
+		writeCalls++
+		_, err := w.Write(testData)
+		return err
+	}, 256*1024)
+	require.NoError(t, err)
+	require.Equal(t, 1, writeCalls)
+	require.False(t, s.CheckInMemCache(digest.Hex()))
+	require.Equal(t, uint64(0), s.memCache.TotalBytes())
+
+	reader, err := s.GetCacheFileReader(digest.Hex())
+	require.NoError(t, err)
+	defer closers.Close(reader)
+	data, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	require.Equal(t, testData, data)
+
+	torrentMeta := metadata.NewTorrentMeta(nil)
+	require.NoError(t, s.GetCacheFileMetadata(digest.Hex(), torrentMeta))
+	require.NotNil(t, torrentMeta.MetaInfo)
+	require.Equal(t, digest, torrentMeta.MetaInfo.Digest())
 }
 
 func TestCAStore_WriteBlobToCacheWithMetaInfo_Errors(t *testing.T) {
@@ -1142,6 +1188,7 @@ func TestCAStore_GetCacheFileReader(t *testing.T) {
 				}
 				added := s.memCache.Add(entry)
 				require.True(t, added)
+				require.Equal(t, uint64(len(data)), s.memCache.TotalBytes())
 			}
 
 			if tt.addToDisk {
@@ -1216,6 +1263,7 @@ func TestCAStore_GetCacheFileMetadata(t *testing.T) {
 				}
 				added := s.memCache.Add(entry)
 				require.True(t, added)
+				require.Equal(t, uint64(len(data)), s.memCache.TotalBytes())
 			} else {
 				// Write to disk only
 				err = s.CreateCacheFile(name, bytes.NewReader(data))
@@ -1285,6 +1333,7 @@ func TestCAStore_GetCacheFileStat(t *testing.T) {
 			}
 			added := s.memCache.Add(entry)
 			require.True(t, added)
+			require.Equal(t, uint64(len(data)), s.memCache.TotalBytes())
 
 			// Get stat from memory
 			fi, err := s.GetCacheFileStat(name)
@@ -1347,6 +1396,7 @@ func TestCAStore_ListCacheFiles(t *testing.T) {
 			expectedFiles := make(map[string]bool)
 
 			// Add entries to memory
+			var memoryTotalBytes uint64
 			for _, dataStr := range tt.memoryEntries {
 				data := []byte(dataStr)
 				digest, err := core.NewDigester().FromBytes(data)
@@ -1360,6 +1410,8 @@ func TestCAStore_ListCacheFiles(t *testing.T) {
 				}
 				added := s.memCache.Add(entry)
 				require.True(t, added)
+				memoryTotalBytes += uint64(len(data))
+				require.Equal(t, memoryTotalBytes, s.memCache.TotalBytes())
 
 				expectedFiles[name] = true
 			}
