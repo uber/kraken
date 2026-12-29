@@ -237,9 +237,15 @@ func (s *CAStore) WriteBlobToCacheWithMetaInfo(
 	pieceLength int64) error {
 	if s.config.MemoryCache.Enabled && s.memCache.TryReserve(size) {
 		log.With("name", name, "size", size).Debug("successfully reserved cache")
-		err := s.addToMemoryCache(name, write, size, pieceLength)
+		entry, added, err := s.addToMemoryCache(name, write, size, pieceLength)
 		if err == nil {
-			return nil
+			if added {
+				return nil
+			}
+			return s.writeCacheFile(name, func(w FileReadWriter) error {
+				_, err := w.Write(entry.Data)
+				return err
+			}, true, pieceLength)
 		}
 		log.With("blob", name).Errorf("error while trying to add the blob to memory cache: %w", err)
 		s.memCache.ReleaseReservation(size)
@@ -259,17 +265,17 @@ func (s *CAStore) addToMemoryCache(
 	write func(w FileReadWriter) error,
 	size uint64,
 	pieceLength int64,
-) error {
+) (*cache.MemoryEntry, bool, error) {
 	tmpWriter := base.NewBufferReadWriter(size)
 
 	if err := write(tmpWriter); err != nil {
-		return err
+		return nil, false, err
 	}
 
 	data := tmpWriter.Bytes()
 	metaInfo, err := s.generateMetadataFromBytes(name, data, pieceLength)
 	if err != nil {
-		return fmt.Errorf("generating metainfo: %w", err)
+		return nil, false, fmt.Errorf("generating metainfo: %w", err)
 	}
 
 	entry := &cache.MemoryEntry{
@@ -279,9 +285,8 @@ func (s *CAStore) addToMemoryCache(
 		CreatedAt: s.clk.Now(),
 	}
 
-	if added := s.memCache.Add(entry); !added {
-		// Multiple goroutines are trying to add the same blob (which should never happen).
-		return fmt.Errorf("entry already in in-memory cache")
+	if !s.memCache.AddWithReservation(entry, size) {
+		return entry, false, nil
 	}
 
 	log.With("name", name, "size", entry.Size(), "cap", cap(data)).Debug("successfully added to cache")
@@ -290,7 +295,7 @@ func (s *CAStore) addToMemoryCache(
 		entry:   entry,
 		retries: 0,
 	})
-	return nil
+	return entry, true, nil
 }
 
 func (s *CAStore) generateMetadataFromBytes(name string, data []byte, pieceLength int64) (*core.MetaInfo, error) {
